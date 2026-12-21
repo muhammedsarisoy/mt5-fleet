@@ -1,27 +1,30 @@
 //! Real backend: one Python worker process per MT5 terminal.
 //!
 //! Thread layout:
-//! * `router` thread: receives `FleetCommand`s, owns the per-terminal slots.
-//! * one `slot` thread per terminal: owns the child process, its request ids,
-//!   the per-account trade queue, timeouts and restarts.
-//! * two reader threads per child (stdout JSON lines, stderr text) that only
-//!   forward lines into the slot's inbox.
+//! * `router` thread: receives `FleetCommand`s, validates ops, owns the per-terminal slots.
+//! * one `slot` thread per terminal: owns the child process, request ids, the
+//!   per-account trade queue, timeouts and restarts. It never blocks on IO.
+//! * per child: a stdout reader, a stderr reader and a stdin **writer** thread.
+//!   Readers only forward lines into the slot inbox; the writer drains a channel,
+//!   so a hung worker can never block the slot (and with it timeouts or shutdown).
 //!
 //! Money-safety invariants (see AGENTS.md):
-//! * trade ops for one account are sent one at a time, each waiting for its response;
-//! * a trade op is never re-sent: on timeout, crash or restart it is reported as failed
-//!   ("state unknown" if it may have reached the terminal, "not sent" if it did not);
-//! * after a timeout or crash, the rest of that batch for that account is not sent.
+//! * only `Op::validate`-clean trading ops are sent, each bound to `expected_login`;
+//! * trade ops for one account are sent one at a time, each waiting for its response,
+//!   and only while the handshake is done **and** the terminal is online;
+//! * a trade op is never re-sent. On crash, write failure or timeout the in-flight op
+//!   is reported "state unknown, check terminal", everything queued "not sent", and the
+//!   worker is killed and restarted (a timed-out worker may still be inside order_send).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use fleet_core::backend::{ConnState, ConnStatus, FleetBackend, FleetCommand, FleetEvent};
+use fleet_core::backend::{ConnState, ConnStatus, ExecOp, FleetBackend, FleetCommand, FleetEvent};
 use fleet_core::model::{AccountKey, TerminalRef, TradeResult};
 use fleet_core::protocol::{
     results, ErrorCode, Op, Request, WorkerError, WorkerMessage, PROTOCOL_VERSION,
@@ -35,7 +38,7 @@ pub struct ProcessConfig {
     pub interval_ms: u64,
     /// Time allowed from spawn to a successful `hello` (cold terminal start is slow).
     pub hello_timeout: Duration,
-    /// Time allowed for one trade op's response.
+    /// Time allowed for one trade op's response. Exceeding it kills the worker.
     pub op_timeout: Duration,
     /// Restart delays after a worker exits; the last value repeats.
     pub backoff: Vec<Duration>,
@@ -120,13 +123,11 @@ enum SlotMsg {
     Line(u64, String),
     Stderr(u64, String),
     Exited(u64),
+    WriteFailed(u64),
 }
 
 enum SlotCmd {
-    Execute {
-        batch_id: u64,
-        items: Vec<(usize, Op)>,
-    },
+    Execute { items: Vec<QueuedOp> },
     LoadSymbols,
     LoadMarketData(String),
     Reconnect,
@@ -170,30 +171,38 @@ fn run_router(cfg: ProcessConfig, rx: Receiver<FleetCommand>, evt: Sender<FleetE
                 send_slot(&slots, &key, SlotCmd::LoadMarketData(symbol))
             }
             FleetCommand::Execute { batch_id, ops } => {
-                let mut per_key: HashMap<AccountKey, Vec<(usize, Op)>> = HashMap::new();
-                for (index, (key, op)) in ops.into_iter().enumerate() {
+                let mut per_key: HashMap<AccountKey, Vec<QueuedOp>> = HashMap::new();
+                for (
+                    index,
+                    ExecOp {
+                        key,
+                        expected_login,
+                        op,
+                    },
+                ) in ops.into_iter().enumerate()
+                {
+                    let reject = |code, msg: String| {
+                        let _ = evt.send(op_error(batch_id, index, &key, code, &msg));
+                    };
                     if !op.is_trading() {
-                        let _ = evt.send(op_error(
-                            batch_id,
-                            index,
-                            &key,
-                            ErrorCode::BadRequest,
-                            "not a trading op; not sent",
-                        ));
-                    } else if slots.contains_key(&key) {
-                        per_key.entry(key).or_default().push((index, op));
+                        reject(ErrorCode::BadRequest, "not a trading op; not sent".into());
+                    } else if let Err(e) = op.validate() {
+                        reject(ErrorCode::BadRequest, format!("invalid op, not sent: {e}"));
+                    } else if expected_login == 0 {
+                        reject(ErrorCode::BadRequest, "no expected login; not sent".into());
+                    } else if !slots.contains_key(&key) {
+                        reject(ErrorCode::NotConnected, "unknown account; not sent".into());
                     } else {
-                        let _ = evt.send(op_error(
+                        per_key.entry(key).or_default().push(QueuedOp {
                             batch_id,
                             index,
-                            &key,
-                            ErrorCode::NotConnected,
-                            "unknown account; not sent",
-                        ));
+                            expected_login,
+                            op,
+                        });
                     }
                 }
                 for (key, items) in per_key {
-                    send_slot(&slots, &key, SlotCmd::Execute { batch_id, items });
+                    send_slot(&slots, &key, SlotCmd::Execute { items });
                 }
             }
             FleetCommand::Shutdown => break,
@@ -249,16 +258,20 @@ enum Pending {
 struct QueuedOp {
     batch_id: u64,
     index: usize,
+    expected_login: u64,
     op: Op,
 }
 
 struct Running {
     generation: u64,
     child: Child,
-    stdin: ChildStdin,
+    /// Lines for the stdin writer thread. Dropping it ends the writer.
+    writer: Sender<String>,
     started: Instant,
-    hello_done: bool,
     hello_sent: bool,
+    hello_done: bool,
+    /// Last `connection.connected` from the worker (trade server reachable).
+    online: bool,
 }
 
 struct Slot {
@@ -345,7 +358,10 @@ impl Slot {
                     self.log(format!("worker stderr: {line}"))
                 }
                 Ok(SlotMsg::Exited(gen)) if self.is_current(gen) => {
-                    self.on_exit("worker process exited")
+                    self.on_failure("worker process exited")
+                }
+                Ok(SlotMsg::WriteFailed(gen)) if self.is_current(gen) => {
+                    self.on_failure("write to worker failed")
                 }
                 Ok(_) => {} // message from an old child generation
                 Err(RecvTimeoutError::Timeout) => {}
@@ -387,9 +403,10 @@ impl Slot {
             hide_console(&mut cmd);
             match cmd.spawn() {
                 Ok(mut child) => {
-                    let stdin = child.stdin.take().expect("piped stdin");
+                    let mut stdin = child.stdin.take().expect("piped stdin");
                     let stdout = child.stdout.take().expect("piped stdout");
                     let stderr = child.stderr.take().expect("piped stderr");
+
                     let tx = self.inbox_tx.clone();
                     thread::spawn(move || {
                         for line in BufReader::new(stdout).lines() {
@@ -405,6 +422,7 @@ impl Slot {
                         }
                         let _ = tx.send(SlotMsg::Exited(gen));
                     });
+
                     let tx = self.inbox_tx.clone();
                     thread::spawn(move || {
                         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -413,13 +431,31 @@ impl Slot {
                             }
                         }
                     });
+
+                    let (writer, lines) = mpsc::channel::<String>();
+                    let tx = self.inbox_tx.clone();
+                    thread::spawn(move || {
+                        for line in lines {
+                            if stdin
+                                .write_all(line.as_bytes())
+                                .and_then(|_| stdin.flush())
+                                .is_err()
+                            {
+                                let _ = tx.send(SlotMsg::WriteFailed(gen));
+                                return;
+                            }
+                        }
+                        // Channel closed: dropping stdin sends EOF, which also stops the worker.
+                    });
+
                     self.running = Some(Running {
                         generation: gen,
                         child,
-                        stdin,
+                        writer,
                         started: Instant::now(),
-                        hello_done: false,
                         hello_sent: false,
+                        hello_done: false,
+                        online: false,
                     });
                     return;
                 }
@@ -433,22 +469,19 @@ impl Slot {
         self.schedule_restart();
     }
 
-    fn write(&mut self, req: &Request) -> bool {
-        let Some(r) = self.running.as_mut() else {
-            return false;
-        };
-        let mut line = serde_json::to_string(req).expect("request serializes");
-        line.push('\n');
-        r.stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| r.stdin.flush())
-            .is_ok()
-    }
-
-    fn request(&mut self, op: Op, pending: Pending) -> Option<u64> {
+    /// Queues one request for the writer thread. Write errors arrive later as `WriteFailed`.
+    fn request(&mut self, op: Op, expected_login: Option<u64>, pending: Pending) -> Option<u64> {
+        let r = self.running.as_ref()?;
         let id = self.next_id;
         self.next_id += 1;
-        if self.write(&Request { id, op }) {
+        let mut line = serde_json::to_string(&Request {
+            id,
+            expected_login,
+            op,
+        })
+        .expect("request serializes");
+        line.push('\n');
+        if r.writer.send(line).is_ok() {
             self.pending.insert(id, pending);
             Some(id)
         } else {
@@ -458,30 +491,25 @@ impl Slot {
 
     fn on_cmd(&mut self, cmd: SlotCmd) {
         match cmd {
-            SlotCmd::Execute { batch_id, items } => {
-                for (index, op) in items {
-                    self.queue.push_back(QueuedOp {
-                        batch_id,
-                        index,
-                        op,
-                    });
-                }
+            SlotCmd::Execute { items, .. } => {
+                self.queue.extend(items);
                 self.pump();
             }
             SlotCmd::LoadSymbols => {
-                if self.ready() {
-                    self.request(Op::ListSymbols, Pending::Symbols);
+                if self.handshaken() {
+                    self.request(Op::ListSymbols, None, Pending::Symbols);
                 }
             }
             SlotCmd::LoadMarketData(symbol) => {
-                if self.ready() {
+                if self.handshaken() {
                     self.request(
                         Op::SymbolSpec {
                             symbol: symbol.clone(),
                         },
+                        None,
                         Pending::Spec,
                     );
-                    self.request(Op::Tick { symbol }, Pending::Tick);
+                    self.request(Op::Tick { symbol }, None, Pending::Tick);
                 }
             }
             SlotCmd::Reconnect => {
@@ -494,26 +522,32 @@ impl Slot {
         }
     }
 
-    fn ready(&self) -> bool {
+    fn handshaken(&self) -> bool {
         self.running.as_ref().is_some_and(|r| r.hello_done)
     }
 
-    /// Sends the next queued trade op if none is in flight.
+    fn can_trade(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.hello_done && r.online)
+    }
+
+    /// Sends the next queued trade op if none is in flight and trading is possible.
     fn pump(&mut self) {
-        if self.in_flight.is_some() {
+        if self.in_flight.is_some() || self.queue.is_empty() {
             return;
         }
-        if !self.ready() {
-            if self.running.is_none() {
-                self.fail_queue("not sent: worker not running");
-            }
-            return; // queued ops wait for the handshake of a starting worker
+        match &self.running {
+            None => return self.fail_queue("not sent: worker not running"),
+            Some(r) if !r.hello_done => return, // waits for the handshake (or its timeout)
+            Some(r) if !r.online => return self.fail_queue("not sent: terminal offline"),
+            Some(_) => {}
         }
-        let Some(q) = self.queue.pop_front() else {
-            return;
-        };
+        debug_assert!(self.can_trade());
+        let q = self.queue.pop_front().expect("non-empty");
         match self.request(
             q.op,
+            Some(q.expected_login),
             Pending::Trade {
                 batch_id: q.batch_id,
                 index: q.index,
@@ -521,16 +555,14 @@ impl Slot {
         ) {
             Some(id) => self.in_flight = Some((id, Instant::now())),
             None => {
-                // The write failed: the line may be partially written. Treat as unknown.
                 let _ = self.evt.send(op_error(
                     q.batch_id,
                     q.index,
                     &self.key(),
-                    ErrorCode::Internal,
-                    "write to worker failed; state unknown, check terminal",
+                    ErrorCode::NotConnected,
+                    "not sent: worker writer closed",
                 ));
-                self.fail_batch(q.batch_id, "not sent: previous op failed");
-                self.on_exit("write to worker failed");
+                self.on_failure("worker writer closed");
             }
         }
     }
@@ -548,19 +580,18 @@ impl Slot {
         }
     }
 
-    fn fail_batch(&mut self, batch_id: u64, why: &str) {
-        let key = self.key();
-        let (drop, keep): (VecDeque<_>, VecDeque<_>) =
-            self.queue.drain(..).partition(|q| q.batch_id == batch_id);
-        self.queue = keep;
-        for q in drop {
-            let _ = self.evt.send(op_error(
-                q.batch_id,
-                q.index,
-                &key,
-                ErrorCode::Internal,
-                why,
-            ));
+    fn fail_in_flight(&mut self, why: &str) {
+        if let Some((id, _)) = self.in_flight.take() {
+            if let Some(Pending::Trade { batch_id, index }) = self.pending.remove(&id) {
+                let msg = format!("{why}; order state unknown, check terminal");
+                let _ = self.evt.send(op_error(
+                    batch_id,
+                    index,
+                    &self.key(),
+                    ErrorCode::Internal,
+                    &msg,
+                ));
+            }
         }
     }
 
@@ -568,33 +599,17 @@ impl Slot {
         let msg: WorkerMessage = match serde_json::from_str(line) {
             Ok(m) => m,
             Err(e) => {
+                // Never log the raw payload: it can contain account details.
                 self.log(format!(
-                    "unparseable worker line ({e}): {}",
-                    truncate(line, 200)
+                    "unparseable worker line ({} bytes): {e}",
+                    line.len()
                 ));
                 return;
             }
         };
         match msg {
             WorkerMessage::Connection { connected, reason } => {
-                let needs_hello = self.running.as_ref().is_some_and(|r| !r.hello_sent);
-                if needs_hello {
-                    if let Some(r) = self.running.as_mut() {
-                        r.hello_sent = true;
-                    }
-                    if self.request(Op::Hello, Pending::Hello).is_none() {
-                        self.on_exit("write to worker failed");
-                    }
-                    if !connected {
-                        self.log(format!("terminal: {reason}"));
-                    }
-                } else if self.ready() {
-                    if connected {
-                        self.status(ConnState::Connected, "");
-                    } else {
-                        self.status(ConnState::TerminalOffline, reason);
-                    }
-                }
+                self.on_connection(connected, reason)
             }
             WorkerMessage::Snapshot { snapshot } => {
                 let _ = self.evt.send(FleetEvent::Snapshot {
@@ -609,6 +624,37 @@ impl Slot {
         }
     }
 
+    fn on_connection(&mut self, connected: bool, reason: String) {
+        let (first, hello_done) = match self.running.as_mut() {
+            None => return,
+            Some(r) => {
+                r.online = connected;
+                let first = !r.hello_sent;
+                r.hello_sent = true;
+                (first, r.hello_done)
+            }
+        };
+        if first {
+            if !connected && !reason.is_empty() {
+                self.log(format!("terminal: {reason}"));
+            }
+            if self.request(Op::Hello, None, Pending::Hello).is_none() {
+                self.on_failure("worker writer closed");
+            }
+            return;
+        }
+        if !hello_done {
+            return;
+        }
+        if connected {
+            self.status(ConnState::Connected, "");
+            self.pump();
+        } else {
+            self.status(ConnState::TerminalOffline, reason);
+            self.fail_queue("not sent: terminal offline");
+        }
+    }
+
     fn on_response(
         &mut self,
         id: u64,
@@ -617,9 +663,11 @@ impl Slot {
     ) {
         let Some(pending) = self.pending.remove(&id) else {
             if id == 0 {
-                self.log(format!("worker rejected a request: {error:?}"));
+                if let Some(e) = error {
+                    self.log(format!("worker rejected a request: {}", e.message));
+                }
             }
-            return; // late answer to a timed-out request; already reported
+            return;
         };
         let key = self.key();
         let outcome: Result<serde_json::Value, WorkerError> = match (result, error) {
@@ -665,22 +713,34 @@ impl Slot {
                 self.stop_child("protocol mismatch");
                 self.status(
                     ConnState::Failed,
-                    format!("worker protocol v{} but app expects v{PROTOCOL_VERSION}; update worker/mt5_worker.py", h.protocol_version),
+                    format!(
+                        "worker protocol v{} but app expects v{PROTOCOL_VERSION}; update worker/mt5_worker.py",
+                        h.protocol_version
+                    ),
                 );
             }
             Ok(h) => {
-                if let Some(r) = self.running.as_mut() {
-                    r.hello_done = true;
-                }
+                let online = match self.running.as_mut() {
+                    Some(r) => {
+                        r.hello_done = true;
+                        r.online
+                    }
+                    None => return,
+                };
                 self.attempts = 0;
+                // Labels only: account numbers stay out of logs (AGENTS.md privacy rule).
                 self.log(format!(
-                    "worker {} connected: MT5 {}, account {} on {}",
-                    h.worker_version, h.mt5_version, h.account.login, h.account.server
+                    "worker {} ready (MT5 {})",
+                    h.worker_version, h.mt5_version
                 ));
-                self.status(
-                    ConnState::Connected,
-                    format!("{} {}", h.account.login, h.account.server),
-                );
+                if online {
+                    self.status(ConnState::Connected, "");
+                } else {
+                    self.status(
+                        ConnState::TerminalOffline,
+                        "terminal not connected to trade server",
+                    );
+                }
                 self.pump();
             }
             Err(e) => {
@@ -689,7 +749,6 @@ impl Slot {
                     ConnState::Failed,
                     format!("handshake failed: {}", e.message),
                 );
-                self.fail_queue("not sent: worker not connected");
                 self.schedule_restart();
             }
         }
@@ -698,51 +757,30 @@ impl Slot {
     fn check_timeouts(&mut self) {
         if let Some(r) = &self.running {
             if !r.hello_done && r.started.elapsed() > self.cfg.hello_timeout {
+                let t = self.cfg.hello_timeout;
                 self.stop_child("handshake timeout");
-                self.status(
-                    ConnState::Failed,
-                    format!("no handshake within {:?}", self.cfg.hello_timeout),
-                );
-                self.fail_queue("not sent: worker not connected");
+                self.status(ConnState::Failed, format!("no handshake within {t:?}"));
                 self.schedule_restart();
                 return;
             }
         }
-        if let Some((id, since)) = self.in_flight {
-            if since.elapsed() > self.cfg.op_timeout {
-                self.in_flight = None;
-                if let Some(Pending::Trade { batch_id, index }) = self.pending.remove(&id) {
-                    let _ = self.evt.send(op_error(
-                        batch_id,
-                        index,
-                        &self.key(),
-                        ErrorCode::Internal,
-                        "timeout; order state unknown, check terminal",
-                    ));
-                    self.fail_batch(batch_id, "not sent: previous op timed out");
-                }
-                self.pump();
-            }
+        if self
+            .in_flight
+            .is_some_and(|(_, since)| since.elapsed() > self.cfg.op_timeout)
+        {
+            // The worker may still be inside order_send: anything written now could execute
+            // much later. Quarantine: report honestly, kill, restart. Never resend.
+            self.on_failure("trade timed out");
         }
     }
 
-    /// Worker died or became unusable: report every trade op honestly, then restart later.
-    fn on_exit(&mut self, why: &str) {
-        let key = self.key();
-        if let Some((id, _)) = self.in_flight.take() {
-            if let Some(Pending::Trade { batch_id, index }) = self.pending.remove(&id) {
-                let _ = self.evt.send(op_error(
-                    batch_id,
-                    index,
-                    &key,
-                    ErrorCode::Internal,
-                    &format!("{why}; order state unknown, check terminal"),
-                ));
-            }
-        }
+    /// Worker unusable: report every trade op honestly, kill it, restart later.
+    fn on_failure(&mut self, why: &str) {
+        self.fail_in_flight(why);
         self.fail_queue(&format!("not sent: {why}"));
         self.pending.clear();
         if let Some(mut r) = self.running.take() {
+            drop(r.writer);
             let _ = r.child.kill();
             let _ = r.child.wait();
         }
@@ -766,35 +804,24 @@ impl Slot {
         self.log(format!("restarting worker in {delay:?}"));
     }
 
-    /// Graceful stop: `shutdown`, wait up to 3 s, then kill. Fails pending trade ops honestly.
+    /// Graceful stop: queue `shutdown`, wait up to 3 s, then kill. The deadline starts
+    /// before anything is written, and writes happen on the writer thread, so this
+    /// cannot hang on a full pipe.
     fn stop_child(&mut self, why: &str) {
-        let key = self.key();
-        if let Some((id, _)) = self.in_flight.take() {
-            if let Some(Pending::Trade { batch_id, index }) = self.pending.remove(&id) {
-                let _ = self.evt.send(op_error(
-                    batch_id,
-                    index,
-                    &key,
-                    ErrorCode::Internal,
-                    &format!("{why}; order state unknown, check terminal"),
-                ));
-            }
-        }
+        self.fail_in_flight(why);
         self.fail_queue(&format!("not sent: {why}"));
         self.pending.clear();
         if let Some(mut r) = self.running.take() {
+            let deadline = Instant::now() + Duration::from_secs(3);
             let mut line = serde_json::to_string(&Request {
                 id: 0,
+                expected_login: None,
                 op: Op::Shutdown,
             })
             .expect("serializes");
             line.push('\n');
-            let _ = r
-                .stdin
-                .write_all(line.as_bytes())
-                .and_then(|_| r.stdin.flush());
-            drop(r.stdin);
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let _ = r.writer.send(line);
+            drop(r.writer); // writer thread ends after the shutdown line -> EOF
             loop {
                 match r.child.try_wait() {
                     Ok(Some(_)) => break,
@@ -819,13 +846,6 @@ fn decode<T>(r: serde_json::Result<T>) -> Result<T, WorkerError> {
     })
 }
 
-fn truncate(s: &str, max: usize) -> &str {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
-}
-
 #[cfg(windows)]
 fn hide_console(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -835,12 +855,3 @@ fn hide_console(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_console(_: &mut Command) {}
-
-/// Exposed for tests and the app's "worker found at ..." diagnostics.
-pub fn describe_script(path: &Path) -> String {
-    format!(
-        "{} ({})",
-        path.display(),
-        if path.is_file() { "found" } else { "missing" }
-    )
-}

@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use fleet_bridge::{ProcessBackend, ProcessConfig};
-use fleet_core::backend::{ConnState, FleetBackend, FleetCommand, FleetEvent};
+use fleet_core::backend::{ConnState, ExecOp, FleetBackend, FleetCommand, FleetEvent};
 use fleet_core::model::{Side, TerminalRef};
 use fleet_core::protocol::Op;
 
@@ -48,12 +48,24 @@ fn terminal(root: &Path, mode: &str, label: &str) -> TerminalRef {
     )
 }
 
+fn exec(key: &str, op: Op) -> ExecOp {
+    ExecOp {
+        key: key.to_string(),
+        expected_login: 5_000_001,
+        op,
+    }
+}
+
 fn backend() -> ProcessBackend {
+    backend_with(Duration::from_secs(5))
+}
+
+fn backend_with(op_timeout: Duration) -> ProcessBackend {
     let mut cfg = ProcessConfig::new(fixture());
     cfg.python = vec![vec!["python".into(), "-u".into()]];
     cfg.interval_ms = 200;
     cfg.hello_timeout = Duration::from_secs(3);
-    cfg.op_timeout = Duration::from_secs(5);
+    cfg.op_timeout = op_timeout;
     cfg.backoff = vec![Duration::from_millis(300)];
     ProcessBackend::start(cfg)
 }
@@ -162,12 +174,12 @@ fn ops_sequential_per_account_parallel_across() {
     });
 
     let ops = vec![
-        (a.key.clone(), market("a1")),
-        (c.key.clone(), market("c1")),
-        (a.key.clone(), market("a2")),
-        (c.key.clone(), market("c2")),
-        (a.key.clone(), market("a3")),
-        (c.key.clone(), market("c3")),
+        exec(&a.key, market("a1")),
+        exec(&c.key, market("c1")),
+        exec(&a.key, market("a2")),
+        exec(&c.key, market("c2")),
+        exec(&a.key, market("a3")),
+        exec(&c.key, market("c3")),
     ];
     let start = Instant::now();
     b.send(FleetCommand::Execute { batch_id: 7, ops });
@@ -208,9 +220,9 @@ fn crash_mid_batch_never_resends() {
     b.send(FleetCommand::Execute {
         batch_id: 1,
         ops: vec![
-            (t.key.clone(), market("x1")),
-            (t.key.clone(), market("x2")),
-            (t.key.clone(), market("x3")),
+            exec(&t.key, market("x1")),
+            exec(&t.key, market("x2")),
+            exec(&t.key, market("x3")),
         ],
     });
     let ev = collect(&b, Duration::from_secs(10), |ev| {
@@ -279,7 +291,7 @@ fn handshake_timeout_fails_queued_ops_and_retries() {
     b.send(FleetCommand::AddTerminal(t.clone()));
     b.send(FleetCommand::Execute {
         batch_id: 3,
-        ops: vec![(t.key.clone(), market("q"))],
+        ops: vec![exec(&t.key, market("q"))],
     });
     let ev = collect(&b, Duration::from_secs(8), |ev| {
         op_results(ev, 3).len() == 1
@@ -301,7 +313,7 @@ fn unknown_account_and_non_trading_ops_are_rejected() {
     let b = backend();
     b.send(FleetCommand::Execute {
         batch_id: 9,
-        ops: vec![("nope".into(), market("z")), ("nope".into(), Op::Snapshot)],
+        ops: vec![exec("nope", market("z")), exec("nope", Op::Snapshot)],
     });
     let ev = collect(&b, Duration::from_secs(3), |ev| {
         op_results(ev, 9).len() == 2
@@ -337,5 +349,135 @@ fn shutdown_leaves_no_orphans() {
     assert!(
         root.join("c/normal/exited").exists(),
         "worker c did not exit cleanly"
+    );
+}
+
+fn state_seen(events: &[FleetEvent], key: &str, state: ConnState) -> bool {
+    events.iter().any(
+        |e| matches!(e, FleetEvent::Status { key: k, status } if k == key && status.state == state),
+    )
+}
+
+#[test]
+fn invalid_ops_are_rejected_before_reaching_a_worker() {
+    require_python!();
+    let root = temp_root("invalid");
+    let t = terminal(&root, "normal", "a");
+    let b = backend();
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    collect(&b, Duration::from_secs(10), |ev| connected(ev, &t.key));
+    let nan_close = Op::ClosePosition {
+        ticket: 1,
+        volume: Some(f64::NAN),
+        deviation_points: 0,
+    };
+    let no_login = ExecOp {
+        key: t.key.clone(),
+        expected_login: 0,
+        op: market("y"),
+    };
+    b.send(FleetCommand::Execute {
+        batch_id: 5,
+        ops: vec![exec(&t.key, nan_close), no_login],
+    });
+    let ev = collect(&b, Duration::from_secs(3), |ev| {
+        op_results(ev, 5).len() == 2
+    });
+    let res = op_results(&ev, 5);
+    assert!(
+        res.iter()
+            .all(|(_, r)| r.as_ref().is_err_and(|m| m.contains("not sent"))),
+        "{res:?}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!root.join("a/normal/trades.log").exists());
+}
+
+#[test]
+fn offline_terminal_is_not_reported_connected_and_gets_no_trades() {
+    require_python!();
+    let root = temp_root("offline");
+    let t = terminal(&root, "offline", "a");
+    let b = backend();
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    let ev = collect(&b, Duration::from_secs(10), |ev| {
+        state_seen(ev, &t.key, ConnState::TerminalOffline)
+    });
+    assert!(
+        state_seen(&ev, &t.key, ConnState::TerminalOffline),
+        "{ev:#?}"
+    );
+    assert!(!connected(&ev, &t.key));
+    b.send(FleetCommand::Execute {
+        batch_id: 6,
+        ops: vec![exec(&t.key, market("o"))],
+    });
+    let ev = collect(&b, Duration::from_secs(3), |ev| {
+        op_results(ev, 6).len() == 1
+    });
+    assert!(op_results(&ev, 6)[0]
+        .1
+        .as_ref()
+        .unwrap_err()
+        .contains("terminal offline"));
+    assert!(!root.join("a/offline/trades.log").exists());
+}
+
+#[test]
+fn timed_out_trade_quarantines_worker_and_never_sends_the_rest() {
+    require_python!();
+    let root = temp_root("hang");
+    let t = terminal(&root, "hangtrade", "a");
+    let b = backend_with(Duration::from_millis(800));
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    collect(&b, Duration::from_secs(10), |ev| connected(ev, &t.key));
+    b.send(FleetCommand::Execute {
+        batch_id: 8,
+        ops: vec![exec(&t.key, market("h1")), exec(&t.key, market("h2"))],
+    });
+    b.send(FleetCommand::Execute {
+        batch_id: 9,
+        ops: vec![exec(&t.key, market("h3"))],
+    });
+    let ev = collect(&b, Duration::from_secs(8), |ev| {
+        op_results(ev, 8).len() == 2 && op_results(ev, 9).len() == 1
+    });
+    let (r8, r9) = (op_results(&ev, 8), op_results(&ev, 9));
+    assert!(
+        r8[0].1.as_ref().unwrap_err().contains("state unknown"),
+        "{r8:?}"
+    );
+    assert!(r8[1].1.as_ref().unwrap_err().contains("not sent"), "{r8:?}");
+    assert!(
+        r9[0].1.as_ref().unwrap_err().contains("not sent"),
+        "other batches must not run on a stuck worker: {r9:?}"
+    );
+    let log = std::fs::read_to_string(root.join("a/hangtrade/trades.log")).unwrap();
+    assert_eq!(
+        log.lines().count(),
+        1,
+        "only h1 may ever reach the worker: {log}"
+    );
+}
+
+#[test]
+fn drop_does_not_hang_on_a_stuck_worker() {
+    require_python!();
+    let root = temp_root("stuckdrop");
+    let t = terminal(&root, "hangtrade", "a");
+    let b = backend_with(Duration::from_secs(60));
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    collect(&b, Duration::from_secs(10), |ev| connected(ev, &t.key));
+    b.send(FleetCommand::Execute {
+        batch_id: 1,
+        ops: vec![exec(&t.key, market("s"))],
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    drop(b);
+    assert!(
+        start.elapsed() < Duration::from_secs(6),
+        "drop took {:?}",
+        start.elapsed()
     );
 }
