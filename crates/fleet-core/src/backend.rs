@@ -35,6 +35,8 @@ pub struct ExecOp {
     pub key: AccountKey,
     /// Login the user saw and confirmed. The op is refused if the terminal is on another account.
     pub expected_login: u64,
+    /// Trade server of that account; login + server identify an account.
+    pub expected_server: String,
     pub op: Op,
 }
 

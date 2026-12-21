@@ -175,14 +175,20 @@ class Worker:
             try:
                 with self.mt5_lock:
                     ti = self.mt5.terminal_info()
-                    now_connected = bool(ti and ti.connected)
-                    snap = self._snapshot_locked() if now_connected else None
+                now_connected = bool(ti and ti.connected)
+                # Publish connectivity first and independently: a failing snapshot read
+                # must never hide that the terminal came back (or went away).
                 if now_connected != self.connected:
                     self.connected = now_connected
                     reason = "" if now_connected else "terminal lost the trade server connection"
                     self.emit({"type": "connection", "connected": now_connected, "reason": reason})
-                if snap is not None:
-                    self.emit({"type": "snapshot", "snapshot": snap})
+                if not now_connected:
+                    continue
+                with self.mt5_lock:
+                    snap = self._snapshot_locked()
+                self.emit({"type": "snapshot", "snapshot": snap})
+            except ProtocolError as exc:
+                self.log("error", f"snapshot skipped: {exc.message}")
             except Exception as exc:  # keep the timer alive; report and continue
                 self.log("error", f"snapshot failed: {exc!r}")
 
@@ -215,8 +221,9 @@ class Worker:
             return True
         if op in TRADING_OPS:
             el = req.get("expected_login")
-            if not isinstance(el, int) or isinstance(el, bool) or el <= 0:
-                self._respond_error(rid, "bad_request", "trading ops require 'expected_login'")
+            es = req.get("expected_server")
+            if not isinstance(el, int) or isinstance(el, bool) or el <= 0 or not isinstance(es, str) or not es:
+                self._respond_error(rid, "bad_request", "trading ops require 'expected_login' and 'expected_server'")
                 return True
         try:
             result = handler(req)
@@ -236,7 +243,7 @@ class Worker:
     def _account_locked(self) -> dict[str, Any]:
         a = self.mt5.account_info()
         if a is None:
-            raise ProtocolError("not_connected", f"account_info failed: {self._last_error()}")
+            raise ProtocolError("internal", f"account_info failed: {self._last_error()}")
         ti = self.mt5.terminal_info()
         return {
             "login": int(a.login),
@@ -344,11 +351,10 @@ class Worker:
         a = self.mt5.account_info()
         if a is None:
             raise ProtocolError("not_connected", f"account_info failed, not sent: {self._last_error()}")
-        expected = int(p["expected_login"])
-        if int(a.login) != expected:
+        if int(a.login) != int(p["expected_login"]) or str(a.server) != str(p["expected_server"]):
             raise ProtocolError(
                 "account_mismatch",
-                f"terminal is logged into a different account than the one confirmed ({expected}); not sent",
+                "terminal is logged into a different account than the one confirmed; not sent",
             )
 
     def _symbol_info_locked(self, symbol: str) -> Any:
@@ -365,6 +371,17 @@ class Worker:
             raise ProtocolError("unknown_symbol", f"no tick for {symbol}")
         return t
 
+    @staticmethod
+    def _market_value(v: Any, what: str) -> float:
+        """Values read from MT5 that go into a trade request must be finite and > 0."""
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            f = math.nan
+        if not (math.isfinite(f) and f > 0):
+            raise ProtocolError("internal", f"invalid {what} from terminal ({v!r}); not sent")
+        return f
+
     def _filling_candidates(self, info: Any) -> list[int]:
         m = self.mt5
         modes = int(getattr(info, "filling_mode", 0) or 0)
@@ -376,10 +393,14 @@ class Worker:
         out.append(m.ORDER_FILLING_RETURN)
         return out
 
-    def _send_locked(self, request: dict[str, Any], fillings: list[int] | None) -> dict[str, Any]:
-        """Sends one trade request. Resends ONLY on 10030 with the next filling mode."""
+    def _send_locked(self, p: dict[str, Any], request: dict[str, Any], fillings: list[int] | None) -> dict[str, Any]:
+        """Sends one trade request. Resends ONLY on 10030 with the next filling mode.
+
+        The account/connectivity guard runs immediately before EVERY order_send,
+        including fallbacks: the terminal can switch accounts between two sends."""
         candidates: list[int | None] = list(fillings) if fillings else [None]
         for i, filling in enumerate(candidates):
+            self._guard_trade_locked(p)
             req = dict(request)
             if filling is not None:
                 req["type_filling"] = filling
@@ -401,12 +422,16 @@ class Worker:
 
     def _position_by_ticket_locked(self, ticket: int) -> Any:
         found = self.mt5.positions_get(ticket=ticket)
+        if found is None:
+            raise ProtocolError("internal", f"positions_get failed: {self._last_error()}")
         if not found:
             raise ProtocolError("unknown_ticket", f"position {ticket} not found")
         return found[0]
 
     def _order_by_ticket_locked(self, ticket: int) -> Any:
         found = self.mt5.orders_get(ticket=ticket)
+        if found is None:
+            raise ProtocolError("internal", f"orders_get failed: {self._last_error()}")
         if not found:
             raise ProtocolError("unknown_ticket", f"order {ticket} not found")
         return found[0]
@@ -480,7 +505,7 @@ class Worker:
                 "symbol": symbol,
                 "volume": volume,
                 "type": m.ORDER_TYPE_BUY if side == "buy" else m.ORDER_TYPE_SELL,
-                "price": float(tick.ask if side == "buy" else tick.bid),
+                "price": self._market_value(tick.ask if side == "buy" else tick.bid, "price"),
                 "sl": _zero_if_none(sl),
                 "tp": _zero_if_none(tp),
                 "deviation": deviation,
@@ -488,7 +513,7 @@ class Worker:
                 "comment": comment,
                 "type_time": m.ORDER_TIME_GTC,
             }
-            return self._send_locked(request, self._filling_candidates(info))
+            return self._send_locked(p, request, self._filling_candidates(info))
 
     def op_pending_order(self, p: dict[str, Any]) -> dict[str, Any]:
         m = self.mt5
@@ -524,7 +549,7 @@ class Worker:
             }
             # MQL5 docs: pending orders use RETURN. FOK/IOC only as a 10030 fallback.
             fillings = [m.ORDER_FILLING_RETURN] + [f for f in self._filling_candidates(info) if f != m.ORDER_FILLING_RETURN]
-            return self._send_locked(request, fillings)
+            return self._send_locked(p, request, fillings)
 
     def op_modify_position(self, p: dict[str, Any]) -> dict[str, Any]:
         ticket = _req(p, "ticket", int)
@@ -539,7 +564,7 @@ class Worker:
                 "sl": _zero_if_none(sl),
                 "tp": _zero_if_none(tp),
             }
-            return self._send_locked(request, None)
+            return self._send_locked(p, request, None)
 
     def op_modify_order(self, p: dict[str, Any]) -> dict[str, Any]:
         ticket = _req(p, "ticket", int)
@@ -560,7 +585,7 @@ class Worker:
             }
             if int(getattr(order, "time_expiration", 0) or 0):
                 request["expiration"] = int(order.time_expiration)
-            return self._send_locked(request, None)
+            return self._send_locked(p, request, None)
 
     def op_close_position(self, p: dict[str, Any]) -> dict[str, Any]:
         m = self.mt5
@@ -581,22 +606,22 @@ class Worker:
                 "action": m.TRADE_ACTION_DEAL,
                 "position": ticket,
                 "symbol": str(pos.symbol),
-                "volume": volume if volume is not None else float(pos.volume),
+                "volume": volume if volume is not None else self._market_value(pos.volume, "position volume"),
                 "type": m.ORDER_TYPE_SELL if is_buy else m.ORDER_TYPE_BUY,
-                "price": float(tick.bid if is_buy else tick.ask),
+                "price": self._market_value(tick.bid if is_buy else tick.ask, "price"),
                 "deviation": deviation,
                 "magic": int(pos.magic),
                 "comment": "mt5-fleet close",
                 "type_time": m.ORDER_TIME_GTC,
             }
-            return self._send_locked(request, self._filling_candidates(info))
+            return self._send_locked(p, request, self._filling_candidates(info))
 
     def op_cancel_order(self, p: dict[str, Any]) -> dict[str, Any]:
         ticket = _req(p, "ticket", int)
         with self.mt5_lock:
             self._guard_trade_locked(p)
             self._order_by_ticket_locked(ticket)
-            return self._send_locked({"action": self.mt5.TRADE_ACTION_REMOVE, "order": ticket}, None)
+            return self._send_locked(p, {"action": self.mt5.TRADE_ACTION_REMOVE, "order": ticket}, None)
 
 
 def _load_mt5() -> Any:

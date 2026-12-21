@@ -23,13 +23,16 @@ python -u worker/mt5_worker.py --path "<abs path to terminal64.exe>" [--portable
 
 ## Messages: bridge -> worker
 
-`{"id": <u64>, "op": "<name>", "expected_login": <u64>?, ...params}`. `id` is unique per worker session.
+`{"id": <u64>, "op": "<name>", "expected_login": <u64>?, "expected_server": <string>?, ...params}`. `id` is unique per worker session.
 
 * **Trading ops** (`market_order`, `pending_order`, `modify_position`, `modify_order`, `close_position`,
-  `cancel_order`) **must** carry `expected_login`: the account the user confirmed the op for. Without it the
-  worker answers `bad_request`. Immediately before `order_send`, under the mt5 lock, the worker checks
-  `terminal_info().connected` (else `not_connected`) and `account_info().login == expected_login`
-  (else `account_mismatch`). Nothing is sent when a check fails.
+  `cancel_order`) **must** carry `expected_login` and `expected_server`: the account the user confirmed the op
+  for (logins are only unique per server). Without them the worker answers `bad_request`. Immediately before
+  **every** `order_send` (including each filling fallback), under the mt5 lock, the worker checks
+  `terminal_info().connected` (else `not_connected`) and that `account_info()` login and server match (else
+  `account_mismatch`). Nothing is sent when a check fails. Error texts never contain account identifiers.
+* Values the worker reads from MT5 and puts into a request (bid/ask, full-close position volume) must be
+  finite and > 0, else `internal` and nothing is sent.
 * Every listed parameter must be **present**. Nullable ones (`sl`, `tp`, close `volume`) take an explicit
   `null`. A missing key is `bad_request`, never read as null, because null means "no stop" or "close all".
 * Numbers must be finite. `volume`, `price`, and non-null `sl`/`tp` must be > 0. MT5 reads 0 as "no stop".
@@ -75,9 +78,10 @@ Every message has `"type"`.
   Skip other types (stop-limit) and send one `log` warning per ticket.
 * `SymbolSpec`: `digits, point, volume_min, volume_max, volume_step, trade_tick_value -> tick_value, trade_tick_size -> tick_size, trade_contract_size -> contract_size`.
 * `Tick`: `bid, ask, time_msc`.
-* A read that returns `None` (`positions_get`, `orders_get`, `symbols_get`, `account_info`) is an **error**
-  (`internal` + `last_error()`), never an empty list. The snapshot timer skips that tick and logs it, so an API
-  hiccup can never look like "no open positions".
+* A read that returns `None` (`positions_get`, `orders_get`, `symbols_get`, `account_info`, and the per-ticket
+  lookups) is an **error** (`internal` + `last_error()`), never an empty list or `unknown_ticket`. The snapshot
+  timer skips that tick and logs it, so an API hiccup can never look like "no open positions".
+* The snapshot timer publishes `connection` changes **before** and independently of building a snapshot.
 * `AccountSnapshot.server_time`: `symbol_info_tick(s).time` for the first visible Market Watch symbol (cache the
   name). If that is unavailable, use the newest position time, else `int(time.time())`.
 * `TradeResult`: `retcode, order, deal, volume, price, comment` from the `order_send` result.

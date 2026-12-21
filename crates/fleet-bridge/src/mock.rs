@@ -12,6 +12,8 @@ use fleet_core::backend::{ConnState, ConnStatus, ExecOp, FleetBackend, FleetComm
 use fleet_core::model::*;
 use fleet_core::protocol::{ErrorCode, Op, WorkerError};
 
+const MOCK_SERVER: &str = "Mock-Server";
+
 const SYMBOLS: &[(&str, f64, u32, f64)] = &[
     // name, start price, digits, tick value per lot per point
     ("EURUSD", 1.08500, 5, 1.0),
@@ -216,12 +218,13 @@ impl Sim {
                     ExecOp {
                         key,
                         expected_login,
+                        expected_server,
                         op,
                     },
                 ) in ops.into_iter().enumerate()
                 {
                     let result = self
-                        .check(&key, expected_login, &op)
+                        .check(&key, expected_login, &expected_server, &op)
                         .and_then(|_| self.exec(&key, op));
                     self.emit(FleetEvent::OpResult {
                         batch_id,
@@ -236,7 +239,13 @@ impl Sim {
     }
 
     /// Same gatekeeping as the real backend: trading ops only, valid values, right account.
-    fn check(&self, key: &AccountKey, expected_login: u64, op: &Op) -> Result<(), WorkerError> {
+    fn check(
+        &self,
+        key: &AccountKey,
+        expected_login: u64,
+        expected_server: &str,
+        op: &Op,
+    ) -> Result<(), WorkerError> {
         let err = |code, message: String| WorkerError { code, message };
         if !op.is_trading() {
             return Err(err(
@@ -250,8 +259,12 @@ impl Sim {
             .accounts
             .get(key)
             .ok_or_else(|| err(ErrorCode::NotConnected, "unknown account; not sent".into()))?;
-        if acct.login != expected_login {
-            return Err(err(ErrorCode::AccountMismatch, format!("terminal is on account {} but the op was confirmed for {expected_login}; not sent", acct.login)));
+        if acct.login != expected_login || expected_server != MOCK_SERVER {
+            return Err(err(
+                ErrorCode::AccountMismatch,
+                "terminal is logged into a different account than the one confirmed; not sent"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -449,7 +462,7 @@ impl Sim {
                 AccountSnapshot {
                     account: AccountInfo {
                         login: acct.login,
-                        server: "Mock-Server".into(),
+                        server: MOCK_SERVER.into(),
                         name: "Mock Trader".into(),
                         currency: "USD".into(),
                         leverage: 100,
@@ -504,6 +517,7 @@ mod tests {
             ops: vec![ExecOp {
                 key: key.clone(),
                 expected_login: 5_000_001,
+                expected_server: MOCK_SERVER.into(),
                 op: Op::MarketOrder {
                     symbol: "EURUSD".into(),
                     side: Side::Buy,
@@ -543,6 +557,7 @@ mod tests {
         let close = |login, volume| ExecOp {
             key: key.clone(),
             expected_login: login,
+            expected_server: MOCK_SERVER.into(),
             op: Op::ClosePosition {
                 ticket: 1,
                 volume,

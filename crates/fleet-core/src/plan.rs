@@ -68,6 +68,7 @@ pub enum PlanLine {
         key: AccountKey,
         /// Account login the plan was computed for (from the snapshot the user saw).
         login: u64,
+        server: String,
         symbol: String,
         volume: f64,
         entry_price: f64,
@@ -91,9 +92,16 @@ impl PlanLine {
     /// The confirmed op to send, if this line is `Ready`.
     pub fn to_exec(&self) -> Option<ExecOp> {
         match self {
-            PlanLine::Ready { key, login, op, .. } => Some(ExecOp {
+            PlanLine::Ready {
+                key,
+                login,
+                server,
+                op,
+                ..
+            } => Some(ExecOp {
                 key: key.clone(),
                 expected_login: *login,
+                expected_server: server.clone(),
                 op: op.clone(),
             }),
             PlanLine::Skipped { .. } => None,
@@ -140,7 +148,7 @@ fn plan_one(intent: &OrderIntent, ctx: &AccountContext<'_>) -> PlanLine {
     if let Err(e) = validate_stops(intent.side, entry_price, intent.sl, intent.tp) {
         return skip(SkipReason::InvalidStops(e));
     }
-    if ctx.account.login == 0 {
+    if ctx.account.login == 0 || ctx.account.server.is_empty() {
         return skip(SkipReason::MissingMarketData);
     }
 
@@ -196,6 +204,7 @@ fn plan_one(intent: &OrderIntent, ctx: &AccountContext<'_>) -> PlanLine {
     PlanLine::Ready {
         key: ctx.key.clone(),
         login: ctx.account.login,
+        server: ctx.account.server.clone(),
         symbol,
         volume,
         entry_price,
@@ -267,6 +276,7 @@ mod tests {
     fn account(equity: f64) -> AccountInfo {
         AccountInfo {
             login: 5000001,
+            server: "Demo-Server".into(),
             balance: equity,
             equity,
             trade_allowed: true,
@@ -470,6 +480,7 @@ mod tests {
         let line = plan_broadcast(&intent(LotMode::Fixed { lots: 1.0 }), &[ctx]).remove(0);
         let exec = line.to_exec().expect("ready");
         assert_eq!(exec.expected_login, 5000001);
+        assert_eq!(exec.expected_server, "Demo-Server");
         assert_eq!(exec.key, "k");
     }
 

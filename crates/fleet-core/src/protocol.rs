@@ -20,6 +20,9 @@ pub struct Request {
     /// refuses the op with `account_mismatch` if the terminal is logged into another account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_login: Option<u64>,
+    /// Trade server of that account (logins are only unique per server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_server: Option<String>,
     #[serde(flatten)]
     pub op: Op,
 }
@@ -266,6 +269,7 @@ mod tests {
         let r = Request {
             id: 7,
             expected_login: Some(5000001),
+            expected_server: Some("Demo-Server".into()),
             op: Op::MarketOrder {
                 symbol: "EURUSD".into(),
                 side: Side::Buy,
@@ -330,10 +334,12 @@ mod tests {
         let v = serde_json::to_value(Request {
             id: 1,
             expected_login: None,
+            expected_server: None,
             op: Op::Snapshot,
         })
         .unwrap();
         assert!(v.get("expected_login").is_none());
+        assert!(v.get("expected_server").is_none());
     }
 
     #[test]

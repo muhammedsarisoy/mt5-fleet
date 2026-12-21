@@ -139,6 +139,7 @@ pub fn bulk_plan<'a>(
                 .map(move |op| ExecOp {
                     key: k.clone(),
                     expected_login: s.account.login,
+                    expected_server: s.account.server.clone(),
                     op,
                 })
         })

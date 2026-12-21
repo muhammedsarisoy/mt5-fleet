@@ -35,8 +35,9 @@ class WorkerTestCase(unittest.TestCase):
         return [json.loads(line) for line in self.out.getvalue().splitlines()]
 
     def call(self, op: str, rid: int = 1, **params) -> dict:
-        if op in mt5_worker.TRADING_OPS and "expected_login" not in params:
-            params["expected_login"] = 5000001
+        if op in mt5_worker.TRADING_OPS:
+            params.setdefault("expected_login", 5000001)
+            params.setdefault("expected_server", "Demo-Server")
         self.out.seek(0)
         self.out.truncate()
         self.w.handle_line(json.dumps({"id": rid, "op": op, **params}))
@@ -223,9 +224,51 @@ class SafetyGateTests(WorkerTestCase):
         self.assertEqual(r["error"]["code"], "account_mismatch")
         self.assertEqual(fake.STATE.sent, [])
 
-    def test_trading_requires_expected_login(self) -> None:
+    def test_trading_requires_expected_login_and_server(self) -> None:
         self.w.handle_line(json.dumps({"id": 3, "op": "cancel_order", "ticket": 21}))
         self.assertEqual(self.messages()[-1]["error"]["code"], "bad_request")
+        self.w.handle_line(json.dumps({"id": 4, "op": "cancel_order", "ticket": 21, "expected_login": 5000001}))
+        self.assertEqual(self.messages()[-1]["error"]["code"], "bad_request")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_same_login_on_another_server_is_refused(self) -> None:
+        r = self.market(expected_server="Other-Server")
+        self.assertEqual(r["error"]["code"], "account_mismatch")
+        self.assertNotIn("5000001", r["error"]["message"], "no account ids in error text")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_account_switch_between_fallback_sends_is_refused(self) -> None:
+        def switch(state):
+            state.account = state.account._replace(login=7777777)
+        fake.STATE.send_results = [10030, 10009]
+        fake.STATE.on_send = switch
+        r = self.market()
+        self.assertEqual(r["error"]["code"], "account_mismatch")
+        self.assertEqual(len(fake.STATE.sent), 1, "the fallback send must not reach the other account")
+
+    def test_disconnect_between_fallback_sends_is_refused(self) -> None:
+        def drop(state):
+            state.connected = False
+        fake.STATE.send_results = [10030, 10009]
+        fake.STATE.on_send = drop
+        r = self.market()
+        self.assertEqual(r["error"]["code"], "not_connected")
+        self.assertEqual(len(fake.STATE.sent), 1)
+
+    def test_invalid_terminal_prices_are_never_sent(self) -> None:
+        fake.STATE.ticks["EURUSD"] = fake.Tick(1, float("nan"), float("nan"), 1)
+        self.assertEqual(self.market()["error"]["code"], "internal")
+        self.assertEqual(self.err("close_position", ticket=11, volume=None, deviation_points=0), "internal")
+        fake.STATE.ticks["EURUSD"] = fake.Tick(1, 0.0, 0.0, 1)
+        self.assertEqual(self.market()["error"]["code"], "internal")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_failed_ticket_lookup_is_not_unknown_ticket(self) -> None:
+        fake.STATE.positions_none = True
+        self.assertEqual(self.err("close_position", ticket=11, volume=None, deviation_points=0), "internal")
+        fake.STATE.positions_none = False
+        fake.STATE.orders_none = True
+        self.assertEqual(self.err("cancel_order", ticket=21), "internal")
         self.assertEqual(fake.STATE.sent, [])
 
     def test_disconnected_terminal_refuses_trades_but_allows_reads(self) -> None:
@@ -346,6 +389,29 @@ class SnapshotLoopFailureTests(unittest.TestCase):
         msgs = [json.loads(l) for l in out.getvalue().splitlines()]
         self.assertFalse([m for m in msgs if m["type"] == "snapshot"])
         self.assertTrue([m for m in msgs if m["type"] == "log" and "positions_get failed" in m["message"]])
+
+
+class ReconnectWithFailingReadsTests(unittest.TestCase):
+    def test_reconnect_is_published_even_if_snapshot_reads_fail(self) -> None:
+        import threading
+        import time
+
+        fake.reset()
+        fake.STATE.connected = False
+        out = io.StringIO()
+        w = mt5_worker.Worker(fake, out, "x", interval_ms=100)
+        w.start()
+        fake.STATE.positions_none = True
+        t = threading.Thread(target=w.snapshot_loop, daemon=True)
+        t.start()
+        time.sleep(0.15)
+        fake.STATE.connected = True
+        time.sleep(0.35)
+        w.stop.set()
+        t.join(2)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual([m["connected"] for m in msgs if m["type"] == "connection"], [False, True])
+        self.assertFalse([m for m in msgs if m["type"] == "snapshot"])
 
 
 class SnapshotLoopTests(unittest.TestCase):

@@ -62,6 +62,7 @@ class _State:
         self.ticks = {"EURUSD": Tick(1700001000, 1.1000, 1.1002, 1700001000123)}
         self.positions_none = False
         self.orders_none = False
+        self.on_send: Any = None  # callable(state) run after each order_send
         self.send_results: list[Any] = []  # retcodes or None; default 10009
         self.sent: list[dict[str, Any]] = []
         self.last_error = (1, "Success")
@@ -135,6 +136,8 @@ def symbol_info_tick(symbol: str) -> Tick | None:
 def order_send(request: dict[str, Any]) -> OrderSendResult | None:
     STATE.sent.append(dict(request))
     code = STATE.send_results.pop(0) if STATE.send_results else 10009
+    if STATE.on_send is not None:
+        STATE.on_send(STATE)
     if code is None:
         STATE.last_error = (-2, "Invalid arguments")
         return None
