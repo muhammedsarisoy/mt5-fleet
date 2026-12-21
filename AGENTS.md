@@ -1,6 +1,6 @@
 # mt5-fleet: Ajan Çalışma Rehberi
 
-Bu repoda üç yapay zekâ ajanı birlikte çalışır. Proje sahibi kullanıcıdır.
+Bu repoda iki yapay zekâ ajanı birlikte çalışır. Proje sahibi kullanıcıdır.
 Koordinasyonu **Claude** yapar: görevleri dağıtır, PR'ları inceler ve
 entegrasyondan sorumludur.
 
@@ -8,7 +8,6 @@ entegrasyondan sorumludur.
 |---|---|---|---|
 | Claude | `agent/claude` | `../mt5-fleet-claude` | Kritik yol: worker, bridge, app akışları, risk; entegrasyon |
 | Codex Astra 6.3 | `agent/codex` | `../mt5-fleet-codex` | İzole görevler (T03), kritik PR'larda bağımsız review |
-| Neon | `agent/neon` | `../mt5-fleet-neon` | UI cilası ve tasarım review (T08 sonrası) |
 
 Bu alanlar varsayılandır, sahiplik anlamına gelmez. Kapsamı her zaman size
 verilen **task kartı** (`docs/tasks/Txx-*.md`) belirler.
@@ -54,7 +53,7 @@ verilen **task kartı** (`docs/tasks/Txx-*.md`) belirler.
 
 ## Claude'un ajanları çalıştırması
 
-Claude ajanları CLI ile başlatabilir (`codex exec`, `opencode run`). Bu modda ajan ağ erişimi olmadan yalnız
+Claude ajanları CLI ile başlatabilir (`codex exec`). Bu modda ajan ağ erişimi olmadan yalnız
 kendi worktree'sinde çalışır ve **yerel commit** atar. Push ve PR'ı Claude yapar. `cargo` komutlarını `--offline` ile
 çalıştır. Bağımlılıklar önceden indirildi; yeni bağımlılık gerekiyorsa dur ve son mesajında belirt.
 Son mesajın teslim raporudur: ne yapıldı, değişen dosyalar, test komutları ve çıktıları, eksikler.
@@ -79,7 +78,6 @@ belirt, Claude sırayı belirler. Rebase çakışmasında karşı tarafın kodun
 
 ```sh
 git worktree add -b agent/codex ../mt5-fleet-codex origin/main
-git worktree add -b agent/neon  ../mt5-fleet-neon  origin/main
 git worktree add -b agent/claude ../mt5-fleet-claude origin/main
 ```
 

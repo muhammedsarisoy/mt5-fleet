@@ -53,9 +53,9 @@ pub struct BulkFilter {
 
 impl BulkFilter {
     fn matches(&self, symbol: &str, side: Side, magic: u64) -> bool {
-        self.symbol.as_deref().map_or(true, |s| s == symbol)
-            && self.side.map_or(true, |s| s == side)
-            && self.magic.map_or(true, |m| m == magic)
+        self.symbol.as_deref().is_none_or(|s| s == symbol)
+            && self.side.is_none_or(|s| s == side)
+            && self.magic.is_none_or(|m| m == magic)
     }
 }
 

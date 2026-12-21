@@ -10,10 +10,10 @@
 | T05 | Fleet dashboard | Claude | T04 | todo |
 | T06 | Order ticket + plan confirmation dialog | Claude | T04 | todo |
 | T07 | Risk enforcement loop | Claude | T04 | todo |
-| T08 | Risk settings + bulk actions UI | Claude (Neon: visual polish after) | T05, T07 | todo |
+| T08 | Risk settings + bulk actions UI | Claude | T05, T07 | todo |
 | T09 | Release packaging + README | Claude | T01-T08 | todo |
 
 Plan (2026-12-21): Claude writes the money-critical path and integration. Codex takes T03 and independently
-reviews critical PRs (`codex exec review`). Neon does UI polish after T08 and gives a second opinion on design.
+reviews critical PRs (`codex exec review`).
 
 Status updates belong in PR descriptions. Claude updates this table on merge.
