@@ -52,6 +52,7 @@ fn exec(key: &str, op: Op) -> ExecOp {
     ExecOp {
         key: key.to_string(),
         expected_login: 5_000_001,
+        expected_server: "Demo-Server".into(),
         op,
     }
 }
@@ -67,6 +68,7 @@ fn backend_with(op_timeout: Duration) -> ProcessBackend {
     cfg.hello_timeout = Duration::from_secs(3);
     cfg.op_timeout = op_timeout;
     cfg.backoff = vec![Duration::from_millis(300)];
+    cfg.read_timeout = Duration::from_secs(20);
     ProcessBackend::start(cfg)
 }
 
@@ -374,6 +376,7 @@ fn invalid_ops_are_rejected_before_reaching_a_worker() {
     let no_login = ExecOp {
         key: t.key.clone(),
         expected_login: 0,
+        expected_server: "Demo-Server".into(),
         op: market("y"),
     };
     b.send(FleetCommand::Execute {
@@ -480,4 +483,58 @@ fn drop_does_not_hang_on_a_stuck_worker() {
         "drop took {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn unanswered_reads_restart_the_worker_without_growing_forever() {
+    require_python!();
+    let root = temp_root("deaf");
+    let t = terminal(&root, "deafreads", "a");
+    let mut cfg = ProcessConfig::new(fixture());
+    cfg.python = vec![vec!["python".into(), "-u".into()]];
+    cfg.interval_ms = 200;
+    cfg.hello_timeout = Duration::from_secs(3);
+    cfg.read_timeout = Duration::from_millis(700);
+    cfg.backoff = vec![Duration::from_millis(300)];
+    let b = ProcessBackend::start(cfg);
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    collect(&b, Duration::from_secs(10), |ev| connected(ev, &t.key));
+    for _ in 0..100 {
+        b.send(FleetCommand::LoadMarketData {
+            key: t.key.clone(),
+            symbol: "EURUSD".into(),
+        });
+    }
+    let ev = collect(&b, Duration::from_secs(5), |ev| {
+        ev.iter().any(|e| matches!(e, FleetEvent::Status { status, .. } if status.detail.contains("unresponsive")))
+    });
+    assert!(
+        ev.iter().any(
+            |e| matches!(e, FleetEvent::Log { message, .. } if message.contains("request dropped"))
+        ),
+        "reads were not bounded"
+    );
+    assert!(ev.iter().any(|e| matches!(e, FleetEvent::Status { status, .. } if status.detail.contains("unresponsive"))), "{ev:#?}");
+}
+
+#[test]
+fn ops_for_an_offline_terminal_fail_immediately_even_behind_nothing() {
+    require_python!();
+    let root = temp_root("offline2");
+    let t = terminal(&root, "offline", "a");
+    let b = backend();
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    collect(&b, Duration::from_secs(10), |ev| {
+        state_seen(ev, &t.key, ConnState::TerminalOffline)
+    });
+    let start = Instant::now();
+    b.send(FleetCommand::Execute {
+        batch_id: 11,
+        ops: vec![exec(&t.key, market("a")), exec(&t.key, market("b"))],
+    });
+    let ev = collect(&b, Duration::from_secs(3), |ev| {
+        op_results(ev, 11).len() == 2
+    });
+    assert_eq!(op_results(&ev, 11).len(), 2);
+    assert!(start.elapsed() < Duration::from_secs(1));
 }

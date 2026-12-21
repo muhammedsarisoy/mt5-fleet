@@ -7,6 +7,7 @@ Behaviour is selected by the name of the directory that contains --path:
   crash2       exits(1) on receiving the 2nd trade op (without answering it)
   hangtrade    never answers trade ops (simulates a stuck order_send)
   offline      terminal initialized but not connected to the trade server
+  deafreads    stops answering read requests (list_symbols/spec/tick)
 On clean exit (shutdown or EOF) it creates "<dir of --path>/exited" so tests can
 prove no orphan process was left behind. Each received trade op is appended to
 "<dir>/trades.log" so tests can count sends across restarts.
@@ -66,6 +67,8 @@ for line in sys.stdin:
         emit({"type": "response", "id": rid, "result": {
             "protocol_version": 99 if mode == "badversion" else 2,
             "worker_version": "fake", "mt5_version": "500.1", "terminal_path": args.path, "account": ACCOUNT}})
+    elif mode == "deafreads" and op in ("list_symbols", "symbol_spec", "tick"):
+        continue
     elif op == "list_symbols":
         emit({"type": "response", "id": rid, "result": ["EURUSD", "XAUUSD"]})
     elif op == "symbol_spec":
@@ -75,8 +78,8 @@ for line in sys.stdin:
     elif op == "tick":
         emit({"type": "response", "id": rid, "result": {"symbol": req["symbol"], "bid": 1.1, "ask": 1.1002, "time_msc": 1}})
     else:  # trade ops
-        if not isinstance(req.get("expected_login"), int):
-            emit({"type": "response", "id": rid, "error": {"code": "bad_request", "message": "missing expected_login"}})
+        if not isinstance(req.get("expected_login"), int) or not req.get("expected_server"):
+            emit({"type": "response", "id": rid, "error": {"code": "bad_request", "message": "missing expected account"}})
             continue
         trades += 1
         with open(os.path.join(base, "trades.log"), "a") as f:

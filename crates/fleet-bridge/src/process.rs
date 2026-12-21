@@ -40,6 +40,9 @@ pub struct ProcessConfig {
     pub hello_timeout: Duration,
     /// Time allowed for one trade op's response. Exceeding it kills the worker.
     pub op_timeout: Duration,
+    /// Time allowed for a read request (symbols/spec/tick). Exceeding it means the
+    /// worker stopped reading stdin: it is restarted.
+    pub read_timeout: Duration,
     /// Restart delays after a worker exits; the last value repeats.
     pub backoff: Vec<Duration>,
 }
@@ -55,6 +58,7 @@ impl ProcessConfig {
             interval_ms: 500,
             hello_timeout: Duration::from_secs(45),
             op_timeout: Duration::from_secs(15),
+            read_timeout: Duration::from_secs(20),
             backoff: [1, 2, 5, 10, 30].map(Duration::from_secs).to_vec(),
         }
     }
@@ -177,6 +181,7 @@ fn run_router(cfg: ProcessConfig, rx: Receiver<FleetCommand>, evt: Sender<FleetE
                     ExecOp {
                         key,
                         expected_login,
+                        expected_server,
                         op,
                     },
                 ) in ops.into_iter().enumerate()
@@ -188,8 +193,11 @@ fn run_router(cfg: ProcessConfig, rx: Receiver<FleetCommand>, evt: Sender<FleetE
                         reject(ErrorCode::BadRequest, "not a trading op; not sent".into());
                     } else if let Err(e) = op.validate() {
                         reject(ErrorCode::BadRequest, format!("invalid op, not sent: {e}"));
-                    } else if expected_login == 0 {
-                        reject(ErrorCode::BadRequest, "no expected login; not sent".into());
+                    } else if expected_login == 0 || expected_server.is_empty() {
+                        reject(
+                            ErrorCode::BadRequest,
+                            "no expected account; not sent".into(),
+                        );
                     } else if !slots.contains_key(&key) {
                         reject(ErrorCode::NotConnected, "unknown account; not sent".into());
                     } else {
@@ -197,6 +205,7 @@ fn run_router(cfg: ProcessConfig, rx: Receiver<FleetCommand>, evt: Sender<FleetE
                             batch_id,
                             index,
                             expected_login,
+                            expected_server,
                             op,
                         });
                     }
@@ -222,6 +231,9 @@ fn send_slot(slots: &HashMap<AccountKey, SlotHandle>, key: &AccountKey, cmd: Slo
         let _ = h.tx.send(SlotMsg::Cmd(cmd));
     }
 }
+
+/// Read requests allowed in flight per worker before new ones are dropped.
+const MAX_PENDING_READS: usize = 32;
 
 fn op_error(
     batch_id: u64,
@@ -259,6 +271,7 @@ struct QueuedOp {
     batch_id: u64,
     index: usize,
     expected_login: u64,
+    expected_server: String,
     op: Op,
 }
 
@@ -282,7 +295,7 @@ struct Slot {
     running: Option<Running>,
     generation: u64,
     next_id: u64,
-    pending: HashMap<u64, Pending>,
+    pending: HashMap<u64, (Pending, Instant)>,
     queue: VecDeque<QueuedOp>,
     in_flight: Option<(u64, Instant)>,
     restart_at: Option<Instant>,
@@ -346,7 +359,11 @@ impl Slot {
                     }
                 }
             }
-            match inbox.recv_timeout(Duration::from_millis(100)) {
+            let msg = inbox.recv_timeout(Duration::from_millis(100));
+            // Deadlines first: a response that arrives after its deadline must not
+            // let the next trade be pumped to a worker that should be quarantined.
+            self.check_timeouts();
+            match msg {
                 Ok(SlotMsg::Cmd(SlotCmd::Stop)) => {
                     self.stop_child("terminal removed");
                     self.status(ConnState::Stopped, "");
@@ -370,7 +387,6 @@ impl Slot {
                     return;
                 }
             }
-            self.check_timeouts();
         }
     }
 
@@ -470,30 +486,59 @@ impl Slot {
     }
 
     /// Queues one request for the writer thread. Write errors arrive later as `WriteFailed`.
-    fn request(&mut self, op: Op, expected_login: Option<u64>, pending: Pending) -> Option<u64> {
+    fn request(
+        &mut self,
+        op: Op,
+        identity: Option<(u64, String)>,
+        pending: Pending,
+    ) -> Option<u64> {
         let r = self.running.as_ref()?;
         let id = self.next_id;
         self.next_id += 1;
+        let (expected_login, expected_server) = match identity {
+            Some((l, s)) => (Some(l), Some(s)),
+            None => (None, None),
+        };
         let mut line = serde_json::to_string(&Request {
             id,
             expected_login,
+            expected_server,
             op,
         })
         .expect("request serializes");
         line.push('\n');
         if r.writer.send(line).is_ok() {
-            self.pending.insert(id, pending);
+            self.pending.insert(id, (pending, Instant::now()));
             Some(id)
         } else {
             None
         }
     }
 
+    fn reads_pending(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|(p, _)| !matches!(p, Pending::Trade { .. }))
+            .count()
+    }
+
     fn on_cmd(&mut self, cmd: SlotCmd) {
         match cmd {
             SlotCmd::Execute { items, .. } => {
                 self.queue.extend(items);
+                if self
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.hello_done && !r.online)
+                {
+                    self.fail_queue("not sent: terminal offline");
+                }
                 self.pump();
+            }
+            SlotCmd::LoadSymbols | SlotCmd::LoadMarketData(_)
+                if self.reads_pending() >= MAX_PENDING_READS =>
+            {
+                self.log("worker is slow to answer; market data request dropped");
             }
             SlotCmd::LoadSymbols => {
                 if self.handshaken() {
@@ -547,7 +592,7 @@ impl Slot {
         let q = self.queue.pop_front().expect("non-empty");
         match self.request(
             q.op,
-            Some(q.expected_login),
+            Some((q.expected_login, q.expected_server)),
             Pending::Trade {
                 batch_id: q.batch_id,
                 index: q.index,
@@ -582,7 +627,7 @@ impl Slot {
 
     fn fail_in_flight(&mut self, why: &str) {
         if let Some((id, _)) = self.in_flight.take() {
-            if let Some(Pending::Trade { batch_id, index }) = self.pending.remove(&id) {
+            if let Some((Pending::Trade { batch_id, index }, _)) = self.pending.remove(&id) {
                 let msg = format!("{why}; order state unknown, check terminal");
                 let _ = self.evt.send(op_error(
                     batch_id,
@@ -661,7 +706,7 @@ impl Slot {
         result: Option<serde_json::Value>,
         error: Option<WorkerError>,
     ) {
-        let Some(pending) = self.pending.remove(&id) else {
+        let Some((pending, _)) = self.pending.remove(&id) else {
             if id == 0 {
                 if let Some(e) = error {
                     self.log(format!("worker rejected a request: {}", e.message));
@@ -764,6 +809,13 @@ impl Slot {
                 return;
             }
         }
+        let read_deadline = self.cfg.read_timeout;
+        if self.pending.values().any(|(p, at)| {
+            !matches!(p, Pending::Trade { .. } | Pending::Hello) && at.elapsed() > read_deadline
+        }) {
+            self.on_failure("worker unresponsive");
+            return;
+        }
         if self
             .in_flight
             .is_some_and(|(_, since)| since.elapsed() > self.cfg.op_timeout)
@@ -808,14 +860,24 @@ impl Slot {
     /// before anything is written, and writes happen on the writer thread, so this
     /// cannot hang on a full pipe.
     fn stop_child(&mut self, why: &str) {
+        let trade_in_flight = self.in_flight.is_some();
         self.fail_in_flight(why);
         self.fail_queue(&format!("not sent: {why}"));
         self.pending.clear();
         if let Some(mut r) = self.running.take() {
+            if trade_in_flight {
+                // The trade line may still sit in the writer buffer. A graceful stop
+                // would give it a chance to execute after we reported it: kill now.
+                drop(r.writer);
+                let _ = r.child.kill();
+                let _ = r.child.wait();
+                return;
+            }
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut line = serde_json::to_string(&Request {
                 id: 0,
                 expected_login: None,
+                expected_server: None,
                 op: Op::Shutdown,
             })
             .expect("serializes");
