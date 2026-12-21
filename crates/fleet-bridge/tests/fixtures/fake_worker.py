@@ -1,0 +1,87 @@
+"""Fake mt5-fleet worker for ProcessBackend tests (stdlib only, no MT5).
+
+Behaviour is selected by the name of the directory that contains --path:
+  normal       answers everything, trade ops succeed after 150 ms
+  slowhello    never answers hello
+  badversion   reports protocol_version 99
+  crash2       exits(1) on receiving the 2nd trade op (without answering it)
+On clean exit (shutdown or EOF) it creates "<dir of --path>/exited" so tests can
+prove no orphan process was left behind. Each received trade op is appended to
+"<dir>/trades.log" so tests can count sends across restarts.
+"""
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--path", required=True)
+ap.add_argument("--portable", action="store_true")
+ap.add_argument("--interval-ms", type=int, default=500)
+args = ap.parse_args()
+
+base = os.path.dirname(args.path)
+mode = os.path.basename(base)
+lock = threading.Lock()
+stop = threading.Event()
+
+
+def emit(msg):
+    with lock:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+ACCOUNT = {
+    "login": 5000001, "server": "Demo-Server", "name": "Fake", "currency": "USD", "leverage": 100,
+    "balance": 100000.0, "equity": 100000.0, "profit": 0.0, "margin": 0.0, "margin_free": 100000.0,
+    "margin_level": 0.0, "trade_allowed": True, "trade_expert": True,
+}
+
+
+def snapshots():
+    while not stop.wait(args.interval_ms / 1000.0):
+        emit({"type": "snapshot", "snapshot": {"account": ACCOUNT, "positions": [], "orders": [], "server_time": int(time.time())}})
+
+
+emit({"type": "connection", "connected": True, "reason": ""})
+threading.Thread(target=snapshots, daemon=True).start()
+print(f"fake worker mode={mode}", file=sys.stderr, flush=True)
+
+trades = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    rid, op = req["id"], req["op"]
+    if op == "shutdown":
+        emit({"type": "response", "id": rid, "result": None})
+        break
+    if op == "hello":
+        if mode == "slowhello":
+            continue
+        emit({"type": "response", "id": rid, "result": {
+            "protocol_version": 99 if mode == "badversion" else 1,
+            "worker_version": "fake", "mt5_version": "500.1", "terminal_path": args.path, "account": ACCOUNT}})
+    elif op == "list_symbols":
+        emit({"type": "response", "id": rid, "result": ["EURUSD", "XAUUSD"]})
+    elif op == "symbol_spec":
+        emit({"type": "response", "id": rid, "result": {
+            "name": req["symbol"], "digits": 5, "point": 1e-5, "volume_min": 0.01, "volume_max": 100.0,
+            "volume_step": 0.01, "tick_value": 1.0, "tick_size": 1e-5, "contract_size": 100000.0}})
+    elif op == "tick":
+        emit({"type": "response", "id": rid, "result": {"symbol": req["symbol"], "bid": 1.1, "ask": 1.1002, "time_msc": 1}})
+    else:  # trade ops
+        trades += 1
+        with open(os.path.join(base, "trades.log"), "a") as f:
+            f.write(f"{op} {req.get('comment', '')}\n")
+        if mode == "crash2" and trades == 2:
+            os._exit(1)
+        time.sleep(0.15)
+        emit({"type": "response", "id": rid, "result": {
+            "retcode": 10009, "order": 1000 + trades, "deal": 2000 + trades, "volume": req.get("volume", 0.0),
+            "price": 1.1, "comment": req.get("comment", "")}})
+
+stop.set()
+open(os.path.join(base, "exited"), "w").close()
