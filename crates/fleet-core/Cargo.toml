@@ -1,0 +1,12 @@
+[package]
+name = "fleet-core"
+description = "Pure, IO-free domain logic for mt5-fleet: models, worker protocol, lot sizing, risk engine, broadcast planning."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

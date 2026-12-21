@@ -1,0 +1,18 @@
+[package]
+name = "fleet-app"
+description = "mt5-fleet desktop UI (egui)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mt5-fleet"
+path = "src/main.rs"
+
+[dependencies]
+fleet-core.workspace = true
+fleet-bridge.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
