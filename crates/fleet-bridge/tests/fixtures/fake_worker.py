@@ -4,6 +4,7 @@ Behaviour is selected by the name of the directory that contains --path:
   normal       answers everything, trade ops succeed after 150 ms
   slowhello    never answers hello
   badversion   reports protocol_version 99
+  v2           reports protocol_version 2 (ignores expected_server; must be refused)
   crash2       exits(1) on receiving the 2nd trade op (without answering it)
   hangtrade    never answers trade ops (simulates a stuck order_send)
   offline      terminal initialized but not connected to the trade server
@@ -65,7 +66,7 @@ for line in sys.stdin:
         if mode == "slowhello":
             continue
         emit({"type": "response", "id": rid, "result": {
-            "protocol_version": 99 if mode == "badversion" else 2,
+            "protocol_version": {"badversion": 99, "v2": 2}.get(mode, 3),
             "worker_version": "fake", "mt5_version": "500.1", "terminal_path": args.path, "account": ACCOUNT}})
     elif mode == "deafreads" and op in ("list_symbols", "symbol_spec", "tick"):
         continue

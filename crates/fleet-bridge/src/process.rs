@@ -536,7 +536,7 @@ impl Slot {
                 self.pump();
             }
             SlotCmd::LoadSymbols | SlotCmd::LoadMarketData(_)
-                if self.reads_pending() >= MAX_PENDING_READS =>
+                if self.reads_pending() + 2 > MAX_PENDING_READS =>
             {
                 self.log("worker is slow to answer; market data request dropped");
             }
@@ -828,14 +828,16 @@ impl Slot {
 
     /// Worker unusable: report every trade op honestly, kill it, restart later.
     fn on_failure(&mut self, why: &str) {
-        self.fail_in_flight(why);
-        self.fail_queue(&format!("not sent: {why}"));
-        self.pending.clear();
+        // Kill first, report second: once we tell the UI "state unknown"/"not sent",
+        // nothing buffered may still reach the terminal.
         if let Some(mut r) = self.running.take() {
             drop(r.writer);
             let _ = r.child.kill();
             let _ = r.child.wait();
         }
+        self.fail_in_flight(why);
+        self.fail_queue(&format!("not sent: {why}"));
+        self.pending.clear();
         self.status(ConnState::Failed, why.to_string());
         self.schedule_restart();
     }
@@ -860,19 +862,19 @@ impl Slot {
     /// before anything is written, and writes happen on the writer thread, so this
     /// cannot hang on a full pipe.
     fn stop_child(&mut self, why: &str) {
-        let trade_in_flight = self.in_flight.is_some();
+        if self.in_flight.is_some() {
+            // The trade line may still sit in the writer buffer. A graceful stop would
+            // give it a chance to execute after we reported it: kill first, then report.
+            if let Some(mut r) = self.running.take() {
+                drop(r.writer);
+                let _ = r.child.kill();
+                let _ = r.child.wait();
+            }
+        }
         self.fail_in_flight(why);
         self.fail_queue(&format!("not sent: {why}"));
         self.pending.clear();
         if let Some(mut r) = self.running.take() {
-            if trade_in_flight {
-                // The trade line may still sit in the writer buffer. A graceful stop
-                // would give it a chance to execute after we reported it: kill now.
-                drop(r.writer);
-                let _ = r.child.kill();
-                let _ = r.child.wait();
-                return;
-            }
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut line = serde_json::to_string(&Request {
                 id: 0,

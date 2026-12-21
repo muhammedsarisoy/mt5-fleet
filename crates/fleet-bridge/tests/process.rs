@@ -538,3 +538,17 @@ fn ops_for_an_offline_terminal_fail_immediately_even_behind_nothing() {
     assert_eq!(op_results(&ev, 11).len(), 2);
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn v2_worker_that_ignores_server_identity_is_refused() {
+    require_python!();
+    let root = temp_root("v2");
+    let t = terminal(&root, "v2", "a");
+    let b = backend();
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    let ev = collect(&b, Duration::from_secs(10), |ev| {
+        state_seen(ev, &t.key, ConnState::Failed)
+    });
+    assert!(ev.iter().any(|e| matches!(e, FleetEvent::Status { status, .. } if status.detail.contains("protocol v2"))), "{ev:#?}");
+    assert!(!connected(&ev, &t.key));
+}
