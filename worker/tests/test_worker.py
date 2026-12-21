@@ -1,0 +1,297 @@
+"""Worker tests against a fake MetaTrader5 module (no terminal needed).
+
+Run: python -m unittest discover -s worker/tests -v
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORKER_DIR = HERE.parent
+sys.path.insert(0, str(HERE / "fakes"))
+sys.path.insert(0, str(WORKER_DIR))
+
+import MetaTrader5 as fake  # noqa: E402  (the fake, via sys.path)
+import mt5_worker  # noqa: E402
+
+
+class WorkerTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        fake.reset()
+        self.out = io.StringIO()
+        self.w = mt5_worker.Worker(fake, self.out, r"C:\MT5\Demo1\terminal64.exe")
+        self.w.start()
+        self.out.seek(0)
+        self.out.truncate()
+
+    def messages(self) -> list[dict]:
+        return [json.loads(line) for line in self.out.getvalue().splitlines()]
+
+    def call(self, op: str, rid: int = 1, **params) -> dict:
+        self.out.seek(0)
+        self.out.truncate()
+        self.w.handle_line(json.dumps({"id": rid, "op": op, **params}))
+        responses = [m for m in self.messages() if m["type"] == "response"]
+        self.assertEqual(len(responses), 1, self.messages())
+        self.assertEqual(responses[0]["id"], rid)
+        return responses[0]
+
+    def ok(self, op: str, **params):
+        r = self.call(op, **params)
+        self.assertNotIn("error", r, r)
+        return r["result"]
+
+    def err(self, op: str, **params) -> str:
+        r = self.call(op, **params)
+        self.assertIn("error", r, r)
+        return r["error"]["code"]
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        fake.reset()
+
+    def test_connection_message_and_no_credentials(self) -> None:
+        out = io.StringIO()
+        w = mt5_worker.Worker(fake, out, r"C:\X\terminal64.exe", portable=True)
+        w.start()
+        msg = json.loads(out.getvalue().splitlines()[0])
+        self.assertEqual(msg, {"type": "connection", "connected": True, "reason": ""})
+        self.assertEqual(fake.STATE.init_kwargs, {"path": r"C:\X\terminal64.exe", "portable": True})
+        for k in ("login", "password", "server"):
+            self.assertNotIn(k, fake.STATE.init_kwargs)
+
+    def test_init_failure_reports_and_refuses_requests(self) -> None:
+        fake.STATE.init_ok = False
+        out = io.StringIO()
+        w = mt5_worker.Worker(fake, out, "x")
+        w.start()
+        msg = json.loads(out.getvalue().splitlines()[0])
+        self.assertFalse(msg["connected"])
+        self.assertIn("Authorization failed", msg["reason"])
+        w.handle_line('{"id":5,"op":"snapshot"}')
+        resp = json.loads(out.getvalue().splitlines()[-1])
+        self.assertEqual(resp["error"]["code"], "not_connected")
+
+    def test_missing_package(self) -> None:
+        out = io.StringIO()
+        w = mt5_worker.Worker(None, out, "x")
+        w.start()
+        self.assertIn("pip install MetaTrader5", json.loads(out.getvalue())["reason"])
+
+
+class ReadOpsTests(WorkerTestCase):
+    def test_hello(self) -> None:
+        r = self.ok("hello")
+        self.assertEqual(r["protocol_version"], 1)
+        self.assertEqual(r["mt5_version"], "500.5120")
+        self.assertEqual(r["account"]["login"], 5000001)
+        self.assertTrue(r["account"]["trade_expert"])
+
+    def test_snapshot_mapping(self) -> None:
+        s = self.ok("snapshot")
+        p1, p2 = s["positions"]
+        self.assertEqual((p1["side"], p1["sl"], p1["tp"], p1["magic"]), ("buy", None, 1.12, 7))
+        self.assertEqual((p2["side"], p2["sl"], p2["tp"]), ("sell", 1.11, None))
+        self.assertEqual(len(s["orders"]), 1, "stop-limit order must be skipped")
+        self.assertEqual(s["orders"][0]["kind"], "buy_limit")
+        self.assertEqual(s["orders"][0]["volume"], 0.2)
+        self.assertEqual(s["server_time"], 1700001000)
+        warns = [m for m in self.messages() if m["type"] == "log" and m["level"] == "warn"]
+        self.assertEqual(len(warns), 1)
+        self.ok("snapshot")
+        self.assertFalse([m for m in self.messages() if m["type"] == "log"], "warn only once per ticket")
+
+    def test_server_time_fallbacks(self) -> None:
+        fake.STATE.ticks = {}
+        self.assertEqual(self.ok("snapshot")["server_time"], 1700000100)
+
+    def test_symbols_spec_tick(self) -> None:
+        self.assertEqual(self.ok("list_symbols"), ["EURUSD"])
+        spec = self.ok("symbol_spec", symbol="EURUSD")
+        self.assertEqual((spec["tick_value"], spec["tick_size"], spec["volume_step"]), (1.0, 0.00001, 0.01))
+        t = self.ok("tick", symbol="EURUSD")
+        self.assertEqual((t["bid"], t["ask"], t["time_msc"]), (1.1, 1.1002, 1700001000123))
+        self.assertEqual(self.err("symbol_spec", symbol="NOPE"), "unknown_symbol")
+
+
+class TradeOpsTests(WorkerTestCase):
+    def market(self, **over):
+        params = dict(symbol="EURUSD", side="buy", volume=0.5, sl=1.09, tp=None, deviation_points=20, magic=42, comment="x" * 40)
+        params.update(over)
+        return self.call("market_order", **params)
+
+    def test_market_buy_uses_ask_and_maps_fields(self) -> None:
+        r = self.market()
+        self.assertEqual(r["result"]["retcode"], 10009)
+        req = fake.STATE.sent[0]
+        self.assertEqual(req["price"], 1.1002)
+        self.assertEqual(req["type"], fake.ORDER_TYPE_BUY)
+        self.assertEqual((req["sl"], req["tp"]), (1.09, 0.0))
+        self.assertEqual((req["magic"], req["deviation"]), (42, 20))
+        self.assertEqual(len(req["comment"]), 31)
+        self.assertEqual(req["type_filling"], fake.ORDER_FILLING_FOK)
+
+    def test_market_sell_uses_bid(self) -> None:
+        self.market(side="sell", sl=None)
+        self.assertEqual(fake.STATE.sent[0]["price"], 1.1)
+        self.assertEqual(fake.STATE.sent[0]["type"], fake.ORDER_TYPE_SELL)
+
+    def test_filling_fallback_only_on_10030(self) -> None:
+        fake.STATE.send_results = [10030, 10009]
+        r = self.market()
+        self.assertEqual(r["result"]["retcode"], 10009)
+        self.assertEqual(len(fake.STATE.sent), 2)
+        self.assertEqual([s["type_filling"] for s in fake.STATE.sent], [fake.ORDER_FILLING_FOK, fake.ORDER_FILLING_IOC])
+
+    def test_no_retry_on_other_failures(self) -> None:
+        for code in (10006, 10004, 10031, 10018):
+            fake.reset()
+            fake.STATE.send_results = [code, 10009]
+            r = self.market()
+            self.assertEqual(r["result"]["retcode"], code, "non-success retcode is a result, not an error")
+            self.assertEqual(len(fake.STATE.sent), 1, f"must not resend after {code}")
+
+    def test_fallback_exhausted_returns_last_10030(self) -> None:
+        fake.STATE.send_results = [10030, 10030, 10030, 10009]
+        r = self.market()
+        self.assertEqual(r["result"]["retcode"], 10030)
+        self.assertEqual(len(fake.STATE.sent), 3, "FOK, IOC, RETURN then stop")
+
+    def test_order_send_none_is_trade_failed(self) -> None:
+        fake.STATE.send_results = [None]
+        r = self.market()
+        self.assertEqual(r["error"]["code"], "trade_failed")
+        self.assertIn("Invalid arguments", r["error"]["message"])
+        self.assertEqual(len(fake.STATE.sent), 1)
+
+    def test_pending_order(self) -> None:
+        r = self.ok("pending_order", symbol="EURUSD", kind="sell_stop", volume=0.1, price=1.09, sl=None, tp=1.08, magic=0, comment="")
+        self.assertEqual(r["retcode"], 10009)
+        req = fake.STATE.sent[0]
+        self.assertEqual((req["action"], req["type"], req["price"]), (fake.TRADE_ACTION_PENDING, fake.ORDER_TYPE_SELL_STOP, 1.09))
+
+    def test_close_full_and_partial(self) -> None:
+        self.ok("close_position", ticket=11, volume=None, deviation_points=10)
+        req = fake.STATE.sent[0]
+        self.assertEqual((req["type"], req["position"], req["volume"], req["price"]), (fake.ORDER_TYPE_SELL, 11, 1.0, 1.1))
+        self.ok("close_position", ticket=12, volume=0.2, deviation_points=10)
+        req = fake.STATE.sent[1]
+        self.assertEqual((req["type"], req["volume"], req["price"]), (fake.ORDER_TYPE_BUY, 0.2, 1.1002))
+        self.assertEqual(self.err("close_position", ticket=12, volume=0.9, deviation_points=10), "bad_request")
+        self.assertEqual(self.err("close_position", ticket=999, volume=None, deviation_points=10), "unknown_ticket")
+
+    def test_modify_and_cancel(self) -> None:
+        self.ok("modify_position", ticket=11, sl=1.095, tp=None)
+        self.assertEqual(fake.STATE.sent[-1], {"action": fake.TRADE_ACTION_SLTP, "position": 11, "symbol": "EURUSD", "sl": 1.095, "tp": 0.0})
+        self.ok("modify_order", ticket=21, price=1.091, sl=None, tp=None)
+        self.assertEqual(fake.STATE.sent[-1]["action"], fake.TRADE_ACTION_MODIFY)
+        self.ok("cancel_order", ticket=21)
+        self.assertEqual(fake.STATE.sent[-1], {"action": fake.TRADE_ACTION_REMOVE, "order": 21})
+        self.assertEqual(self.err("cancel_order", ticket=5), "unknown_ticket")
+        self.assertNotIn("type_filling", fake.STATE.sent[0])
+
+    def test_param_validation(self) -> None:
+        self.assertEqual(self.market(side="long")["error"]["code"], "bad_request")
+        self.assertEqual(self.market(volume=0)["error"]["code"], "bad_request")
+        self.assertEqual(self.market(volume="1")["error"]["code"], "bad_request")
+        self.assertEqual(self.market(magic=True)["error"]["code"], "bad_request")
+        self.assertEqual(fake.STATE.sent, [], "invalid requests must never reach order_send")
+
+
+class DispatchTests(WorkerTestCase):
+    def test_bad_json_and_unknown_op(self) -> None:
+        self.w.handle_line("{nope")
+        self.assertEqual(self.messages()[-1]["id"], 0)
+        self.assertEqual(self.messages()[-1]["error"]["code"], "bad_request")
+        self.assertEqual(self.err("explode"), "bad_request")
+        self.w.handle_line('{"op":"hello"}')
+        self.assertEqual(self.messages()[-1]["id"], 0)
+
+    def test_internal_error_keeps_worker_alive(self) -> None:
+        original = fake.account_info
+        fake.account_info = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            self.assertEqual(self.err("snapshot"), "internal")
+        finally:
+            fake.account_info = original
+        self.ok("snapshot")
+
+    def test_shutdown_returns_false(self) -> None:
+        self.assertFalse(self.w.handle_line('{"id":9,"op":"shutdown"}'))
+        self.assertEqual(self.messages()[-1], {"type": "response", "id": 9, "result": None})
+
+
+class EndToEndTests(unittest.TestCase):
+    def test_subprocess_round_trip(self) -> None:
+        env = dict(os.environ, PYTHONPATH=str(HERE / "fakes"), PYTHONIOENCODING="utf-8")
+        lines = [
+            {"id": 1, "op": "hello"},
+            {"id": 2, "op": "list_symbols"},
+            {"id": 3, "op": "tick", "symbol": "EURUSD"},
+            {"id": 4, "op": "shutdown"},
+        ]
+        proc = subprocess.run(
+            [sys.executable, "-u", str(WORKER_DIR / "mt5_worker.py"), "--path", r"C:\MT5\Demo1\terminal64.exe", "--interval-ms", "5000"],
+            input="".join(json.dumps(l) + "\n" for l in lines),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        msgs = [json.loads(l) for l in proc.stdout.splitlines()]
+        self.assertEqual(msgs[0]["type"], "connection")
+        responses = [m for m in msgs if m["type"] == "response"]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4])
+        self.assertEqual(responses[1]["result"], ["EURUSD"])
+
+    def test_exits_on_stdin_eof(self) -> None:
+        env = dict(os.environ, PYTHONPATH=str(HERE / "fakes"))
+        proc = subprocess.run(
+            [sys.executable, "-u", str(WORKER_DIR / "mt5_worker.py"), "--path", "x"],
+            input="",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class SnapshotLoopTests(unittest.TestCase):
+    def test_pushes_snapshots_and_connection_changes(self) -> None:
+        import threading
+        import time
+
+        fake.reset()
+        out = io.StringIO()
+        w = mt5_worker.Worker(fake, out, "x", interval_ms=100)
+        w.start()
+        t = threading.Thread(target=w.snapshot_loop, daemon=True)
+        t.start()
+        time.sleep(0.35)
+        fake.STATE.connected = False
+        time.sleep(0.3)
+        w.stop.set()
+        t.join(2)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines()]
+        snaps = [m for m in msgs if m["type"] == "snapshot"]
+        conns = [m for m in msgs if m["type"] == "connection"]
+        self.assertGreaterEqual(len(snaps), 2)
+        self.assertEqual([c["connected"] for c in conns], [True, False])
+        last_snap_index = max(i for i, m in enumerate(msgs) if m["type"] == "snapshot")
+        disconnect_index = max(i for i, m in enumerate(msgs) if m["type"] == "connection")
+        self.assertLess(last_snap_index, disconnect_index, "no snapshots while disconnected")
+
+
+if __name__ == "__main__":
+    unittest.main()
