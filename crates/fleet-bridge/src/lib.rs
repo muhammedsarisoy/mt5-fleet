@@ -1,3 +1,4 @@
+pub mod discovery;
 pub mod mock;
 pub mod process;
 
