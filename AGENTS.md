@@ -6,9 +6,9 @@ entegrasyondan sorumludur.
 
 | Ajan | Branch | Worktree | Varsayılan alan |
 |---|---|---|---|
-| Claude | `agent/claude` | `../mt5-fleet-claude` | `fleet-core`, risk motoru, review, entegrasyon |
-| Codex Astra 6.3 | `agent/codex` | `../mt5-fleet-codex` | `worker/` (Python), `fleet-bridge` (süreç yönetimi) |
-| Neon | `agent/neon` | `../mt5-fleet-neon` | `fleet-app` (egui arayüzü) |
+| Claude | `agent/claude` | `../mt5-fleet-claude` | Kritik yol: worker, bridge, app akışları, risk; entegrasyon |
+| Codex Astra 6.3 | `agent/codex` | `../mt5-fleet-codex` | İzole görevler (T03), kritik PR'larda bağımsız review |
+| Neon | `agent/neon` | `../mt5-fleet-neon` | UI cilası ve tasarım review (T08 sonrası) |
 
 Bu alanlar varsayılandır, sahiplik anlamına gelmez. Kapsamı her zaman size
 verilen **task kartı** (`docs/tasks/Txx-*.md`) belirler.
@@ -51,6 +51,13 @@ verilen **task kartı** (`docs/tasks/Txx-*.md`) belirler.
   geçmeli. Testler gerçek MT5 olmadan, sahte bir `MetaTrader5` modülüyle çalışır.
 * Hata yutulmaz: ya kullanıcıya gösterilir (Log/Status event) ya da açıkça yorumla gerekçelendirilir.
 * Commit mesajı: Conventional Commits (`feat(bridge): ...`, `fix(core): ...`, `test(worker): ...`).
+
+## Claude'un ajanları çalıştırması
+
+Claude ajanları CLI ile başlatabilir (`codex exec`, `opencode run`). Bu modda ajan ağ erişimi olmadan yalnız
+kendi worktree'sinde çalışır ve **yerel commit** atar. Push ve PR'ı Claude yapar. `cargo` komutlarını `--offline` ile
+çalıştır. Bağımlılıklar önceden indirildi; yeni bağımlılık gerekiyorsa dur ve son mesajında belirt.
+Son mesajın teslim raporudur: ne yapıldı, değişen dosyalar, test komutları ve çıktıları, eksikler.
 
 ## Teslim (PR)
 
