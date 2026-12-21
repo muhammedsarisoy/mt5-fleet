@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use fleet_core::backend::{ConnState, ConnStatus, FleetBackend, FleetCommand, FleetEvent};
+use fleet_core::backend::{ConnState, ConnStatus, ExecOp, FleetBackend, FleetCommand, FleetEvent};
 use fleet_core::model::*;
 use fleet_core::protocol::{ErrorCode, Op, WorkerError};
 
@@ -211,8 +211,18 @@ impl Sim {
                 }
             }
             FleetCommand::Execute { batch_id, ops } => {
-                for (index, (key, op)) in ops.into_iter().enumerate() {
-                    let result = self.exec(&key, op);
+                for (
+                    index,
+                    ExecOp {
+                        key,
+                        expected_login,
+                        op,
+                    },
+                ) in ops.into_iter().enumerate()
+                {
+                    let result = self
+                        .check(&key, expected_login, &op)
+                        .and_then(|_| self.exec(&key, op));
                     self.emit(FleetEvent::OpResult {
                         batch_id,
                         index,
@@ -223,6 +233,27 @@ impl Sim {
             }
             FleetCommand::Shutdown => {}
         }
+    }
+
+    /// Same gatekeeping as the real backend: trading ops only, valid values, right account.
+    fn check(&self, key: &AccountKey, expected_login: u64, op: &Op) -> Result<(), WorkerError> {
+        let err = |code, message: String| WorkerError { code, message };
+        if !op.is_trading() {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "not a trading op; not sent".into(),
+            ));
+        }
+        op.validate()
+            .map_err(|e| err(ErrorCode::BadRequest, format!("invalid op, not sent: {e}")))?;
+        let acct = self
+            .accounts
+            .get(key)
+            .ok_or_else(|| err(ErrorCode::NotConnected, "unknown account; not sent".into()))?;
+        if acct.login != expected_login {
+            return Err(err(ErrorCode::AccountMismatch, format!("terminal is on account {} but the op was confirmed for {expected_login}; not sent", acct.login)));
+        }
+        Ok(())
     }
 
     fn exec(&mut self, key: &AccountKey, op: Op) -> Result<TradeResult, WorkerError> {
@@ -470,9 +501,10 @@ mod tests {
         let key = account_key(r"C:\MT5\Demo1\terminal64.exe");
         b.send(FleetCommand::Execute {
             batch_id: 1,
-            ops: vec![(
-                key.clone(),
-                Op::MarketOrder {
+            ops: vec![ExecOp {
+                key: key.clone(),
+                expected_login: 5_000_001,
+                op: Op::MarketOrder {
                     symbol: "EURUSD".into(),
                     side: Side::Buy,
                     volume: 0.5,
@@ -482,7 +514,7 @@ mod tests {
                     magic: 7,
                     comment: "t".into(),
                 },
-            )],
+            }],
         });
         match wait_for(&b, |e| matches!(e, FleetEvent::OpResult { .. })) {
             FleetEvent::OpResult {
@@ -501,6 +533,38 @@ mod tests {
             FleetEvent::Snapshot { snapshot, .. } => assert_eq!(snapshot.positions[0].magic, 7),
             _ => unreachable!(),
         }
+        b.send(FleetCommand::Shutdown);
+    }
+
+    #[test]
+    fn mock_refuses_wrong_account_and_invalid_ops() {
+        let b = MockBackend::with_accounts(1, 50);
+        let key = account_key(r"C:\MT5\Demo1\terminal64.exe");
+        let close = |login, volume| ExecOp {
+            key: key.clone(),
+            expected_login: login,
+            op: Op::ClosePosition {
+                ticket: 1,
+                volume,
+                deviation_points: 0,
+            },
+        };
+        b.send(FleetCommand::Execute {
+            batch_id: 2,
+            ops: vec![close(999, None), close(5_000_001, Some(f64::NAN))],
+        });
+        let mut codes = Vec::new();
+        while codes.len() < 2 {
+            if let FleetEvent::OpResult { result: Err(e), .. } =
+                wait_for(&b, |e| matches!(e, FleetEvent::OpResult { .. }))
+            {
+                codes.push(e.code);
+            }
+        }
+        assert_eq!(
+            codes,
+            vec![ErrorCode::AccountMismatch, ErrorCode::BadRequest]
+        );
         b.send(FleetCommand::Shutdown);
     }
 }

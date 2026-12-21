@@ -16,7 +16,7 @@ ORDER_TYPE_BUY_STOP_LIMIT, ORDER_TYPE_SELL_STOP_LIMIT = 6, 7
 TRADE_ACTION_DEAL, TRADE_ACTION_PENDING, TRADE_ACTION_SLTP = 1, 5, 6
 TRADE_ACTION_MODIFY, TRADE_ACTION_REMOVE = 7, 8
 ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN = 0, 1, 2
-ORDER_TIME_GTC = 0
+ORDER_TIME_GTC, ORDER_TIME_DAY, ORDER_TIME_SPECIFIED = 0, 1, 2
 
 AccountInfo = namedtuple(
     "AccountInfo",
@@ -28,7 +28,8 @@ TradePosition = namedtuple(
     "ticket symbol type volume price_open price_current sl tp profit swap magic comment time",
 )
 TradeOrder = namedtuple(
-    "TradeOrder", "ticket symbol type volume_current price_open sl tp magic comment time_setup"
+    "TradeOrder",
+    "ticket symbol type volume_current price_open sl tp magic comment time_setup type_time time_expiration",
 )
 SymbolInfo = namedtuple(
     "SymbolInfo",
@@ -50,14 +51,17 @@ class _State:
             TradePosition(12, "EURUSD", POSITION_TYPE_SELL, 0.5, 1.1, 1.1005, 1.11, 0.0, -25.0, -1.0, 0, "b", 1700000100),
         ]
         self.orders = [
-            TradeOrder(21, "EURUSD", ORDER_TYPE_BUY_LIMIT, 0.2, 1.09, 1.08, 0.0, 0, "p", 1700000200),
-            TradeOrder(22, "EURUSD", ORDER_TYPE_BUY_STOP_LIMIT, 0.2, 1.12, 0.0, 0.0, 0, "sl", 1700000300),
+            TradeOrder(21, "EURUSD", ORDER_TYPE_BUY_LIMIT, 0.2, 1.09, 1.08, 0.0, 0, "p", 1700000200, ORDER_TIME_GTC, 0),
+            TradeOrder(22, "EURUSD", ORDER_TYPE_BUY_STOP_LIMIT, 0.2, 1.12, 0.0, 0.0, 0, "sl", 1700000300, ORDER_TIME_GTC, 0),
+            TradeOrder(23, "EURUSD", ORDER_TYPE_SELL_LIMIT, 0.1, 1.12, 0.0, 0.0, 0, "exp", 1700000400, ORDER_TIME_SPECIFIED, 1700086400),
         ]
         self.symbols = {
             "EURUSD": SymbolInfo("EURUSD", True, 5, 0.00001, 0.01, 100.0, 0.01, 1.0, 0.00001, 100000.0, 3),
             "HIDDEN": SymbolInfo("HIDDEN", False, 2, 0.01, 0.01, 10.0, 0.01, 1.0, 0.01, 1.0, 0),
         }
         self.ticks = {"EURUSD": Tick(1700001000, 1.1000, 1.1002, 1700001000123)}
+        self.positions_none = False
+        self.orders_none = False
         self.send_results: list[Any] = []  # retcodes or None; default 10009
         self.sent: list[dict[str, Any]] = []
         self.last_error = (1, "Success")
@@ -98,11 +102,17 @@ def account_info() -> AccountInfo:
     return STATE.account
 
 
-def positions_get(ticket: int | None = None, **_: Any) -> tuple:
+def positions_get(ticket: int | None = None, **_: Any) -> tuple | None:
+    if STATE.positions_none:
+        STATE.last_error = (-10001, "IPC send failed")
+        return None
     return tuple(p for p in STATE.positions if ticket is None or p.ticket == ticket)
 
 
-def orders_get(ticket: int | None = None, **_: Any) -> tuple:
+def orders_get(ticket: int | None = None, **_: Any) -> tuple | None:
+    if STATE.orders_none:
+        STATE.last_error = (-10001, "IPC send failed")
+        return None
     return tuple(o for o in STATE.orders if ticket is None or o.ticket == ticket)
 
 

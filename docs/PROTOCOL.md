@@ -1,4 +1,4 @@
-# Worker protocol v1 (normative)
+# Worker protocol v2 (normative)
 
 One Python process ("worker") per MT5 terminal. The bridge talks to it over
 **stdin/stdout, one JSON object per line** (UTF-8, `\n`-terminated, flushed
@@ -23,7 +23,17 @@ python -u worker/mt5_worker.py --path "<abs path to terminal64.exe>" [--portable
 
 ## Messages: bridge -> worker
 
-`{"id": <u64>, "op": "<name>", ...params}`. `id` is unique per worker session.
+`{"id": <u64>, "op": "<name>", "expected_login": <u64>?, ...params}`. `id` is unique per worker session.
+
+* **Trading ops** (`market_order`, `pending_order`, `modify_position`, `modify_order`, `close_position`,
+  `cancel_order`) **must** carry `expected_login`: the account the user confirmed the op for. Without it the
+  worker answers `bad_request`. Immediately before `order_send`, under the mt5 lock, the worker checks
+  `terminal_info().connected` (else `not_connected`) and `account_info().login == expected_login`
+  (else `account_mismatch`). Nothing is sent when a check fails.
+* Every listed parameter must be **present**. Nullable ones (`sl`, `tp`, close `volume`) take an explicit
+  `null`. A missing key is `bad_request`, never read as null, because null means "no stop" or "close all".
+* Numbers must be finite. `volume`, `price`, and non-null `sl`/`tp` must be > 0. MT5 reads 0 as "no stop".
+  The bridge validates the same rules before sending (`Op::validate`).
 
 | op | params | result |
 |---|---|---|
@@ -49,7 +59,7 @@ Every message has `"type"`.
 
 * `{"type":"response","id":N,"result":<value>}`: success. Exactly one response per request id.
 * `{"type":"response","id":N,"error":{"code":"<code>","message":"..."}}`: failure.
-  Codes: `not_connected`, `bad_request`, `unknown_symbol`, `unknown_ticket`, `trade_failed`, `internal`.
+  Codes: `not_connected`, `bad_request`, `unknown_symbol`, `unknown_ticket`, `trade_failed`, `account_mismatch`, `internal`.
   If a line cannot be parsed, or has no `id`, the worker replies with `id: 0` and `bad_request`.
 * `{"type":"snapshot","snapshot":<AccountSnapshot>}`: pushed every `--interval-ms` while connected.
 * `{"type":"connection","connected":bool,"reason":"..."}`: sent on every change of
@@ -65,6 +75,9 @@ Every message has `"type"`.
   Skip other types (stop-limit) and send one `log` warning per ticket.
 * `SymbolSpec`: `digits, point, volume_min, volume_max, volume_step, trade_tick_value -> tick_value, trade_tick_size -> tick_size, trade_contract_size -> contract_size`.
 * `Tick`: `bid, ask, time_msc`.
+* A read that returns `None` (`positions_get`, `orders_get`, `symbols_get`, `account_info`) is an **error**
+  (`internal` + `last_error()`), never an empty list. The snapshot timer skips that tick and logs it, so an API
+  hiccup can never look like "no open positions".
 * `AccountSnapshot.server_time`: `symbol_info_tick(s).time` for the first visible Market Watch symbol (cache the
   name). If that is unavailable, use the newest position time, else `int(time.time())`.
 * `TradeResult`: `retcode, order, deal, volume, price, comment` from the `order_send` result.
@@ -77,8 +90,10 @@ Every message has `"type"`.
   `deviation`, `magic`, `comment[:31]`, `type_time=ORDER_TIME_GTC`.
 * Close: opposite-side DEAL with `position=ticket`, `volume` = requested volume or the full position volume.
 * Modify position: `TRADE_ACTION_SLTP` with `position`, `symbol`, `sl`, `tp`.
-  Modify order: `TRADE_ACTION_MODIFY` with `order`, `price`, `sl`, `tp`. Cancel: `TRADE_ACTION_REMOVE` with `order`.
-* Filling mode: derive candidates from `symbol_info().filling_mode` (bit 1 = FOK, bit 2 = IOC), then RETURN.
+  Modify order: `TRADE_ACTION_MODIFY` with `order`, `price`, `sl`, `tp`, and the order's **existing** `type_time`
+  (plus `expiration` when set). The lifetime is never changed silently. Cancel: `TRADE_ACTION_REMOVE` with `order`.
+* Filling mode for market and close: derive candidates from `symbol_info().filling_mode` (bit 1 = FOK, bit 2 = IOC),
+  then RETURN. Pending orders: RETURN first (MQL5 docs), then FOK/IOC.
   Retry with the next candidate **only** on retcode `10030` (TRADE_RETCODE_INVALID_FILL), because that code
   guarantees nothing was placed. **Never retry on any other code.** A duplicate order is the worst bug this
   project can have.

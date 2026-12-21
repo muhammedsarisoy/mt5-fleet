@@ -35,6 +35,8 @@ class WorkerTestCase(unittest.TestCase):
         return [json.loads(line) for line in self.out.getvalue().splitlines()]
 
     def call(self, op: str, rid: int = 1, **params) -> dict:
+        if op in mt5_worker.TRADING_OPS and "expected_login" not in params:
+            params["expected_login"] = 5000001
         self.out.seek(0)
         self.out.truncate()
         self.w.handle_line(json.dumps({"id": rid, "op": op, **params}))
@@ -90,7 +92,7 @@ class StartupTests(unittest.TestCase):
 class ReadOpsTests(WorkerTestCase):
     def test_hello(self) -> None:
         r = self.ok("hello")
-        self.assertEqual(r["protocol_version"], 1)
+        self.assertEqual(r["protocol_version"], mt5_worker.PROTOCOL_VERSION)
         self.assertEqual(r["mt5_version"], "500.5120")
         self.assertEqual(r["account"]["login"], 5000001)
         self.assertTrue(r["account"]["trade_expert"])
@@ -100,7 +102,7 @@ class ReadOpsTests(WorkerTestCase):
         p1, p2 = s["positions"]
         self.assertEqual((p1["side"], p1["sl"], p1["tp"], p1["magic"]), ("buy", None, 1.12, 7))
         self.assertEqual((p2["side"], p2["sl"], p2["tp"]), ("sell", 1.11, None))
-        self.assertEqual(len(s["orders"]), 1, "stop-limit order must be skipped")
+        self.assertEqual(len(s["orders"]), 2, "stop-limit order must be skipped")
         self.assertEqual(s["orders"][0]["kind"], "buy_limit")
         self.assertEqual(s["orders"][0]["volume"], 0.2)
         self.assertEqual(s["server_time"], 1700001000)
@@ -172,11 +174,12 @@ class TradeOpsTests(WorkerTestCase):
         self.assertIn("Invalid arguments", r["error"]["message"])
         self.assertEqual(len(fake.STATE.sent), 1)
 
-    def test_pending_order(self) -> None:
+    def test_pending_order_uses_return_filling_first(self) -> None:
         r = self.ok("pending_order", symbol="EURUSD", kind="sell_stop", volume=0.1, price=1.09, sl=None, tp=1.08, magic=0, comment="")
         self.assertEqual(r["retcode"], 10009)
         req = fake.STATE.sent[0]
         self.assertEqual((req["action"], req["type"], req["price"]), (fake.TRADE_ACTION_PENDING, fake.ORDER_TYPE_SELL_STOP, 1.09))
+        self.assertEqual(req["type_filling"], fake.ORDER_FILLING_RETURN)
 
     def test_close_full_and_partial(self) -> None:
         self.ok("close_position", ticket=11, volume=None, deviation_points=10)
@@ -193,6 +196,7 @@ class TradeOpsTests(WorkerTestCase):
         self.assertEqual(fake.STATE.sent[-1], {"action": fake.TRADE_ACTION_SLTP, "position": 11, "symbol": "EURUSD", "sl": 1.095, "tp": 0.0})
         self.ok("modify_order", ticket=21, price=1.091, sl=None, tp=None)
         self.assertEqual(fake.STATE.sent[-1]["action"], fake.TRADE_ACTION_MODIFY)
+        self.assertNotIn("expiration", fake.STATE.sent[-1])
         self.ok("cancel_order", ticket=21)
         self.assertEqual(fake.STATE.sent[-1], {"action": fake.TRADE_ACTION_REMOVE, "order": 21})
         self.assertEqual(self.err("cancel_order", ticket=5), "unknown_ticket")
@@ -204,6 +208,63 @@ class TradeOpsTests(WorkerTestCase):
         self.assertEqual(self.market(volume="1")["error"]["code"], "bad_request")
         self.assertEqual(self.market(magic=True)["error"]["code"], "bad_request")
         self.assertEqual(fake.STATE.sent, [], "invalid requests must never reach order_send")
+
+
+class SafetyGateTests(WorkerTestCase):
+    """Findings from the independent review of PR #1 (account, connectivity, malformed input)."""
+
+    def market(self, **over):
+        params = dict(symbol="EURUSD", side="buy", volume=0.5, sl=None, tp=None, deviation_points=20, magic=0, comment="")
+        params.update(over)
+        return self.call("market_order", **params)
+
+    def test_account_mismatch_is_refused_before_order_send(self) -> None:
+        r = self.market(expected_login=5000002)
+        self.assertEqual(r["error"]["code"], "account_mismatch")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_trading_requires_expected_login(self) -> None:
+        self.w.handle_line(json.dumps({"id": 3, "op": "cancel_order", "ticket": 21}))
+        self.assertEqual(self.messages()[-1]["error"]["code"], "bad_request")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_disconnected_terminal_refuses_trades_but_allows_reads(self) -> None:
+        fake.STATE.connected = False
+        for op, params in [
+            ("market_order", dict(symbol="EURUSD", side="buy", volume=0.1, sl=None, tp=None, deviation_points=0, magic=0, comment="")),
+            ("close_position", dict(ticket=11, volume=None, deviation_points=0)),
+            ("cancel_order", dict(ticket=21)),
+        ]:
+            self.assertEqual(self.err(op, **params), "not_connected", op)
+        self.assertEqual(fake.STATE.sent, [])
+        self.ok("snapshot")
+
+    def test_missing_nullable_fields_are_rejected(self) -> None:
+        self.assertEqual(self.err("close_position", ticket=11, deviation_points=0), "bad_request")
+        self.assertEqual(self.err("modify_position", ticket=11), "bad_request")
+        self.assertEqual(self.err("modify_position", ticket=11, sl=None), "bad_request")
+        self.assertEqual(fake.STATE.sent, [], "a missing field must never mean 'close all' or 'remove stop'")
+
+    def test_non_finite_and_zero_values_are_rejected(self) -> None:
+        line = '{"id":4,"op":"market_order","expected_login":5000001,"symbol":"EURUSD","side":"buy","volume":NaN,"sl":null,"tp":null,"deviation_points":0,"magic":0,"comment":""}'
+        self.w.handle_line(line)
+        self.assertEqual(self.messages()[-1]["error"]["code"], "bad_request")
+        self.assertEqual(self.market(sl=0.0)["error"]["code"], "bad_request")
+        self.assertEqual(self.market(volume=float("inf"))["error"]["code"], "bad_request")
+        self.assertEqual(self.err("close_position", ticket=11, volume=-1.0, deviation_points=0), "bad_request")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_failed_reads_are_errors_not_empty_accounts(self) -> None:
+        fake.STATE.positions_none = True
+        self.assertEqual(self.err("snapshot"), "internal")
+        fake.STATE.positions_none = False
+        fake.STATE.orders_none = True
+        self.assertEqual(self.err("snapshot"), "internal")
+
+    def test_modify_order_keeps_expiration(self) -> None:
+        self.ok("modify_order", ticket=23, price=1.121, sl=None, tp=None)
+        req = fake.STATE.sent[-1]
+        self.assertEqual((req["type_time"], req["expiration"]), (fake.ORDER_TIME_SPECIFIED, 1700086400))
 
 
 class DispatchTests(WorkerTestCase):
@@ -265,6 +326,26 @@ class EndToEndTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class SnapshotLoopFailureTests(unittest.TestCase):
+    def test_failed_read_pushes_no_snapshot(self) -> None:
+        import threading
+        import time
+
+        fake.reset()
+        fake.STATE.positions_none = True
+        out = io.StringIO()
+        w = mt5_worker.Worker(fake, out, "x", interval_ms=100)
+        w.start()
+        t = threading.Thread(target=w.snapshot_loop, daemon=True)
+        t.start()
+        time.sleep(0.35)
+        w.stop.set()
+        t.join(2)
+        msgs = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertFalse([m for m in msgs if m["type"] == "snapshot"])
+        self.assertTrue([m for m in msgs if m["type"] == "log" and "positions_get failed" in m["message"]])
 
 
 class SnapshotLoopTests(unittest.TestCase):

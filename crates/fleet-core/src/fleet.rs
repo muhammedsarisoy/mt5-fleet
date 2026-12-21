@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::ExecOp;
 use crate::model::{AccountKey, AccountSnapshot, Side};
 use crate::protocol::Op;
 
@@ -122,17 +123,25 @@ pub fn bulk_ops(
     ops
 }
 
-/// A bulk action over several accounts, for the confirmation dialog.
+/// A bulk action over several accounts, for the confirmation dialog. Each op is
+/// bound to the login in the snapshot the user saw (see `ExecOp::expected_login`).
 pub fn bulk_plan<'a>(
     accounts: impl IntoIterator<Item = (&'a AccountKey, &'a AccountSnapshot)>,
     action: BulkAction,
     filter: &BulkFilter,
     deviation_points: u32,
-) -> Vec<(AccountKey, Vec<Op>)> {
+) -> Vec<ExecOp> {
     accounts
         .into_iter()
-        .map(|(k, s)| (k.clone(), bulk_ops(s, action, filter, deviation_points)))
-        .filter(|(_, ops)| !ops.is_empty())
+        .flat_map(|(k, s)| {
+            bulk_ops(s, action, filter, deviation_points)
+                .into_iter()
+                .map(move |op| ExecOp {
+                    key: k.clone(),
+                    expected_login: s.account.login,
+                    op,
+                })
+        })
         .collect()
 }
 
@@ -225,6 +234,21 @@ mod tests {
             bulk_ops(&snap(), BulkAction::ClosePositions, &buys, 10).len(),
             2
         );
+    }
+
+    #[test]
+    fn bulk_plan_binds_login() {
+        let mut s = snap();
+        s.account.login = 42;
+        let k = "k".to_string();
+        let plan = bulk_plan(
+            [(&k, &s)],
+            BulkAction::CancelPending,
+            &BulkFilter::default(),
+            0,
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].expected_login, 42);
     }
 
     #[test]
