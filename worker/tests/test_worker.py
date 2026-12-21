@@ -327,6 +327,25 @@ class Round3Tests(WorkerTestCase):
         self.assertEqual(r["retcode"], 10009)
         self.assertEqual([s["volume"] for s in fake.STATE.sent], [1.0, 1.0])
 
+    def test_account_switch_during_fallback_reread_is_refused(self) -> None:
+        original = fake.positions_get
+        calls = {"n": 0}
+
+        def switching_positions_get(ticket=None, **kw):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the re-read before the fallback send
+                fake.STATE.account = fake.STATE.account._replace(login=7777777)
+            return original(ticket=ticket, **kw)
+
+        fake.positions_get = switching_positions_get
+        fake.STATE.send_results = [10030, 10009]
+        try:
+            r = self.call("close_position", ticket=11, volume=None, deviation_points=0)
+        finally:
+            fake.positions_get = original
+        self.assertEqual(r["error"]["code"], "account_mismatch")
+        self.assertEqual(len(fake.STATE.sent), 1)
+
     def test_nan_position_volume_blocks_partial_close(self) -> None:
         fake.STATE.positions = [p._replace(volume=float("nan")) if p.ticket == 11 else p for p in fake.STATE.positions]
         self.assertEqual(self.err("close_position", ticket=11, volume=0.1, deviation_points=0), "internal")

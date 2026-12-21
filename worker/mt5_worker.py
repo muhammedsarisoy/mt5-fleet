@@ -411,9 +411,10 @@ class Worker:
         including fallbacks: the terminal can switch accounts between two sends."""
         candidates: list[int | None] = list(fillings) if fillings else [None]
         for i, filling in enumerate(candidates):
-            self._guard_trade_locked(p)
             if i > 0 and before_retry is not None:
                 before_retry(request)  # may raise: nothing more is sent
+            # Last thing before order_send: nothing may run between this guard and the send.
+            self._guard_trade_locked(p)
             req = dict(request)
             if filling is not None:
                 req["type_filling"] = filling
