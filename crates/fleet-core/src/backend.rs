@@ -29,6 +29,17 @@ pub struct ConnStatus {
     pub detail: String,
 }
 
+/// One confirmed trading op for one account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecOp {
+    pub key: AccountKey,
+    /// Login the user saw and confirmed. The op is refused if the terminal is on another account.
+    pub expected_login: u64,
+    /// Trade server of that account; login + server identify an account.
+    pub expected_server: String,
+    pub op: Op,
+}
+
 /// UI -> backend.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FleetCommand {
@@ -45,11 +56,12 @@ pub enum FleetCommand {
         symbol: String,
     },
     /// Run already-confirmed ops. Ops for one account run sequentially in the
-    /// given order; different accounts run in parallel. Each op yields one
-    /// `FleetEvent::OpResult` with the same `batch_id` and its index.
+    /// given order; different accounts run in parallel. Each op yields exactly one
+    /// `FleetEvent::OpResult` with the same `batch_id` and its index in `ops`.
+    /// Invalid ops (`Op::validate`) and non-trading ops are rejected, never sent.
     Execute {
         batch_id: u64,
-        ops: Vec<(AccountKey, Op)>,
+        ops: Vec<ExecOp>,
     },
     Shutdown,
 }

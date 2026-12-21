@@ -10,12 +10,20 @@ use crate::model::{
     AccountInfo, AccountSnapshot, PendingKind, Side, SymbolSpec, Tick, TradeResult,
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// v3: trading ops carry expected_login + expected_server (v2 workers ignored the server).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Bridge -> worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
+    /// For trading ops: the account login the user confirmed the op for. The worker
+    /// refuses the op with `account_mismatch` if the terminal is logged into another account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_login: Option<u64>,
+    /// Trade server of that account (logins are only unique per server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_server: Option<String>,
     #[serde(flatten)]
     pub op: Op,
 }
@@ -81,6 +89,72 @@ pub enum Op {
 }
 
 impl Op {
+    /// Rejects values that would change meaning on the wire or in MT5:
+    /// non-finite numbers (serde_json writes NaN/inf as `null`, which means
+    /// "none"/"full close"), non-positive volumes/prices, and SL/TP of 0
+    /// (MT5 reads 0 as "no stop"). Call before sending any op.
+    pub fn validate(&self) -> Result<(), String> {
+        fn pos(name: &str, v: f64) -> Result<(), String> {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be a finite number > 0, got {v}"))
+            }
+        }
+        fn opt(name: &str, v: Option<f64>) -> Result<(), String> {
+            v.map_or(Ok(()), |x| pos(name, x))
+        }
+        fn sym(s: &str) -> Result<(), String> {
+            if s.trim().is_empty() {
+                Err("symbol is empty".into())
+            } else {
+                Ok(())
+            }
+        }
+        match self {
+            Op::SymbolSpec { symbol } | Op::Tick { symbol } => sym(symbol),
+            Op::MarketOrder {
+                symbol,
+                volume,
+                sl,
+                tp,
+                ..
+            } => {
+                sym(symbol)?;
+                pos("volume", *volume)?;
+                opt("sl", *sl)?;
+                opt("tp", *tp)
+            }
+            Op::PendingOrder {
+                symbol,
+                volume,
+                price,
+                sl,
+                tp,
+                ..
+            } => {
+                sym(symbol)?;
+                pos("volume", *volume)?;
+                pos("price", *price)?;
+                opt("sl", *sl)?;
+                opt("tp", *tp)
+            }
+            Op::ModifyPosition { sl, tp, .. } => {
+                opt("sl", *sl)?;
+                opt("tp", *tp)
+            }
+            Op::ModifyOrder { price, sl, tp, .. } => {
+                pos("price", *price)?;
+                opt("sl", *sl)?;
+                opt("tp", *tp)
+            }
+            Op::ClosePosition { volume, .. } => opt("volume", *volume),
+            Op::Hello | Op::Snapshot | Op::ListSymbols | Op::CancelOrder { .. } | Op::Shutdown => {
+                Ok(())
+            }
+        }
+    }
+
     /// True for operations that can change positions or orders on the account.
     pub fn is_trading(&self) -> bool {
         matches!(
@@ -149,6 +223,8 @@ pub enum ErrorCode {
     UnknownTicket,
     /// `order_send` returned `None` (see message for `mt5.last_error()`).
     TradeFailed,
+    /// The terminal is logged into a different account than `expected_login`.
+    AccountMismatch,
     Internal,
 }
 
@@ -193,6 +269,8 @@ mod tests {
     fn request_wire_format_is_flat() {
         let r = Request {
             id: 7,
+            expected_login: Some(5000001),
+            expected_server: Some("Demo-Server".into()),
             op: Op::MarketOrder {
                 symbol: "EURUSD".into(),
                 side: Side::Buy,
@@ -208,6 +286,7 @@ mod tests {
         assert_eq!(v["id"], 7);
         assert_eq!(v["op"], "market_order");
         assert_eq!(v["side"], "buy");
+        assert_eq!(v["expected_login"], 5000001);
         assert!(v["tp"].is_null());
         let back: Request = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
@@ -249,6 +328,63 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn expected_login_is_omitted_when_none() {
+        let v = serde_json::to_value(Request {
+            id: 1,
+            expected_login: None,
+            expected_server: None,
+            op: Op::Snapshot,
+        })
+        .unwrap();
+        assert!(v.get("expected_login").is_none());
+        assert!(v.get("expected_server").is_none());
+    }
+
+    #[test]
+    fn validate_rejects_values_that_change_meaning() {
+        let m = |volume: f64, sl: Option<f64>| Op::MarketOrder {
+            symbol: "EURUSD".into(),
+            side: Side::Buy,
+            volume,
+            sl,
+            tp: None,
+            deviation_points: 10,
+            magic: 0,
+            comment: String::new(),
+        };
+        assert!(m(0.1, Some(1.05)).validate().is_ok());
+        assert!(m(f64::NAN, None).validate().is_err());
+        assert!(m(0.0, None).validate().is_err());
+        assert!(m(0.1, Some(f64::NAN)).validate().is_err());
+        assert!(
+            m(0.1, Some(0.0)).validate().is_err(),
+            "SL 0 would silently mean no stop"
+        );
+        assert!(Op::ClosePosition {
+            ticket: 1,
+            volume: Some(f64::INFINITY),
+            deviation_points: 0
+        }
+        .validate()
+        .is_err());
+        assert!(Op::ClosePosition {
+            ticket: 1,
+            volume: None,
+            deviation_points: 0
+        }
+        .validate()
+        .is_ok());
+        assert!(Op::ModifyPosition {
+            ticket: 1,
+            sl: Some(-1.0),
+            tp: None
+        }
+        .validate()
+        .is_err());
+        assert!(Op::Tick { symbol: " ".into() }.validate().is_err());
     }
 
     #[test]

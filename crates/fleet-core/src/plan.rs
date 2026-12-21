@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::ExecOp;
 use crate::model::{AccountInfo, AccountKey, PendingKind, Side, SymbolSpec, Tick};
 use crate::protocol::Op;
 use crate::risk::{pre_trade_check, RiskReport, RiskRules};
@@ -65,6 +66,9 @@ pub enum SkipReason {
 pub enum PlanLine {
     Ready {
         key: AccountKey,
+        /// Account login the plan was computed for (from the snapshot the user saw).
+        login: u64,
+        server: String,
         symbol: String,
         volume: f64,
         entry_price: f64,
@@ -82,6 +86,25 @@ impl PlanLine {
     pub fn key(&self) -> &AccountKey {
         match self {
             PlanLine::Ready { key, .. } | PlanLine::Skipped { key, .. } => key,
+        }
+    }
+
+    /// The confirmed op to send, if this line is `Ready`.
+    pub fn to_exec(&self) -> Option<ExecOp> {
+        match self {
+            PlanLine::Ready {
+                key,
+                login,
+                server,
+                op,
+                ..
+            } => Some(ExecOp {
+                key: key.clone(),
+                expected_login: *login,
+                expected_server: server.clone(),
+                op: op.clone(),
+            }),
+            PlanLine::Skipped { .. } => None,
         }
     }
 }
@@ -124,6 +147,9 @@ fn plan_one(intent: &OrderIntent, ctx: &AccountContext<'_>) -> PlanLine {
     };
     if let Err(e) = validate_stops(intent.side, entry_price, intent.sl, intent.tp) {
         return skip(SkipReason::InvalidStops(e));
+    }
+    if ctx.account.login == 0 || ctx.account.server.is_empty() {
+        return skip(SkipReason::MissingMarketData);
     }
 
     let raw = match raw_lots(
@@ -172,8 +198,13 @@ fn plan_one(intent: &OrderIntent, ctx: &AccountContext<'_>) -> PlanLine {
             comment: intent.comment.clone(),
         },
     };
+    if let Err(e) = op.validate() {
+        return skip(SkipReason::InvalidStops(e));
+    }
     PlanLine::Ready {
         key: ctx.key.clone(),
+        login: ctx.account.login,
+        server: ctx.account.server.clone(),
         symbol,
         volume,
         entry_price,
@@ -198,6 +229,20 @@ pub fn validate_stops(
     sl: Option<f64>,
     tp: Option<f64>,
 ) -> Result<(), String> {
+    let finite_pos = |name: &str, v: f64| -> Result<(), String> {
+        if v.is_finite() && v > 0.0 {
+            Ok(())
+        } else {
+            Err(format!("{name} must be a finite price > 0, got {v}"))
+        }
+    };
+    finite_pos("entry", entry)?;
+    if let Some(v) = sl {
+        finite_pos("SL", v)?;
+    }
+    if let Some(v) = tp {
+        finite_pos("TP", v)?;
+    }
     let s = side.sign();
     if let Some(sl) = sl {
         if (entry - sl) * s <= 0.0 {
@@ -230,6 +275,8 @@ mod tests {
 
     fn account(equity: f64) -> AccountInfo {
         AccountInfo {
+            login: 5000001,
+            server: "Demo-Server".into(),
             balance: equity,
             equity,
             trade_allowed: true,
@@ -399,6 +446,42 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn stops_must_be_finite_and_positive() {
+        assert!(validate_stops(Side::Buy, 1.1, Some(f64::NAN), None).is_err());
+        assert!(
+            validate_stops(Side::Buy, 1.1, Some(0.0), None).is_err(),
+            "SL 0 means no stop in MT5"
+        );
+        assert!(validate_stops(Side::Sell, 1.1, None, Some(f64::NEG_INFINITY)).is_err());
+        assert!(validate_stops(Side::Buy, f64::NAN, None, None).is_err());
+        assert!(validate_stops(Side::Buy, 1.1, Some(1.0), Some(1.2)).is_ok());
+    }
+
+    #[test]
+    fn ready_lines_carry_login_into_exec_ops() {
+        let syms = vec!["EURUSD".to_string()];
+        let spec = test_spec();
+        let t = tick("EURUSD");
+        let k = "k".to_string();
+        let a = account(100_000.0);
+        let ctx = AccountContext {
+            key: &k,
+            connected: true,
+            account: &a,
+            symbols: &syms,
+            spec: Some(&spec),
+            tick: Some(&t),
+            rules: None,
+            report: None,
+        };
+        let line = plan_broadcast(&intent(LotMode::Fixed { lots: 1.0 }), &[ctx]).remove(0);
+        let exec = line.to_exec().expect("ready");
+        assert_eq!(exec.expected_login, 5000001);
+        assert_eq!(exec.expected_server, "Demo-Server");
+        assert_eq!(exec.key, "k");
     }
 
     #[test]
