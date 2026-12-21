@@ -310,6 +310,40 @@ class SafetyGateTests(WorkerTestCase):
         self.assertEqual((req["type_time"], req["expiration"]), (fake.ORDER_TIME_SPECIFIED, 1700086400))
 
 
+class Round3Tests(WorkerTestCase):
+    def test_close_fallback_aborts_if_position_changed(self) -> None:
+        def shrink(state):
+            state.positions = [p._replace(volume=0.1) if p.ticket == 11 else p for p in state.positions]
+        fake.STATE.send_results = [10030, 10009]
+        fake.STATE.on_send = shrink
+        r = self.call("close_position", ticket=11, volume=None, deviation_points=0)
+        self.assertEqual(r["error"]["code"], "internal")
+        self.assertIn("changed", r["error"]["message"])
+        self.assertEqual(len(fake.STATE.sent), 1)
+
+    def test_close_fallback_proceeds_if_position_unchanged(self) -> None:
+        fake.STATE.send_results = [10030, 10009]
+        r = self.ok("close_position", ticket=11, volume=None, deviation_points=0)
+        self.assertEqual(r["retcode"], 10009)
+        self.assertEqual([s["volume"] for s in fake.STATE.sent], [1.0, 1.0])
+
+    def test_nan_position_volume_blocks_partial_close(self) -> None:
+        fake.STATE.positions = [p._replace(volume=float("nan")) if p.ticket == 11 else p for p in fake.STATE.positions]
+        self.assertEqual(self.err("close_position", ticket=11, volume=0.1, deviation_points=0), "internal")
+        self.assertEqual(fake.STATE.sent, [])
+
+    def test_snapshot_discarded_if_account_switches_mid_read(self) -> None:
+        original = fake.orders_get
+        def switching_orders_get(ticket=None, **kw):
+            fake.STATE.account = fake.STATE.account._replace(login=7777777)
+            return original(ticket=ticket, **kw)
+        fake.orders_get = switching_orders_get
+        try:
+            self.assertEqual(self.err("snapshot"), "internal")
+        finally:
+            fake.orders_get = original
+
+
 class DispatchTests(WorkerTestCase):
     def test_bad_json_and_unknown_op(self) -> None:
         self.w.handle_line("{nope")

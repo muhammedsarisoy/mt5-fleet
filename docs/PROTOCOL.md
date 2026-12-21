@@ -1,4 +1,4 @@
-# Worker protocol v2 (normative)
+# Worker protocol v3 (normative)
 
 One Python process ("worker") per MT5 terminal. The bridge talks to it over
 **stdin/stdout, one JSON object per line** (UTF-8, `\n`-terminated, flushed
@@ -82,6 +82,11 @@ Every message has `"type"`.
   lookups) is an **error** (`internal` + `last_error()`), never an empty list or `unknown_ticket`. The snapshot
   timer skips that tick and logs it, so an API hiccup can never look like "no open positions".
 * The snapshot timer publishes `connection` changes **before** and independently of building a snapshot.
+* A snapshot is built from one account: `account_info()` is re-read after positions and orders, and the snapshot
+  is discarded (`internal`) if login or server changed in between.
+* Close fallback: before a 10030 fallback send, the position is re-read and must have the same side, symbol and
+  volume. Otherwise nothing more is sent (`internal`).
+* Version history: v2 added `expected_login`; v3 added `expected_server`. A v2 worker must be refused.
 * `AccountSnapshot.server_time`: `symbol_info_tick(s).time` for the first visible Market Watch symbol (cache the
   name). If that is unavailable, use the newest position time, else `int(time.time())`.
 * `TradeResult`: `retcode, order, deal, volume, price, comment` from the `order_send` result.

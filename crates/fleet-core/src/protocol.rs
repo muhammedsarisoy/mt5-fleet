@@ -10,7 +10,8 @@ use crate::model::{
     AccountInfo, AccountSnapshot, PendingKind, Side, SymbolSpec, Tick, TradeResult,
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3: trading ops carry expected_login + expected_server (v2 workers ignored the server).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Bridge -> worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

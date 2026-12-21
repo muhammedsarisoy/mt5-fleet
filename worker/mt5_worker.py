@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Callable, TextIO
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 WORKER_VERSION = "0.1.0"
 RETCODE_INVALID_FILL = 10030
 COMMENT_MAX = 31
@@ -330,12 +330,17 @@ class Worker:
         return int(time.time())
 
     def _snapshot_locked(self) -> dict[str, Any]:
+        """All parts must come from one account: if the terminal switched accounts
+        while we were reading, the snapshot is discarded."""
         account = self._account_locked()
         raw_positions = self.mt5.positions_get()
         if raw_positions is None:
             raise ProtocolError("internal", f"positions_get failed: {self._last_error()}")
         positions = [self._position(p) for p in raw_positions]
         orders = self._orders_locked()
+        after = self.mt5.account_info()
+        if after is None or int(after.login) != account["login"] or str(after.server) != account["server"]:
+            raise ProtocolError("internal", "account changed while reading the snapshot; discarded")
         return {
             "account": account,
             "positions": positions,
@@ -350,7 +355,7 @@ class Worker:
             raise ProtocolError("not_connected", "terminal is not connected to the trade server; not sent")
         a = self.mt5.account_info()
         if a is None:
-            raise ProtocolError("not_connected", f"account_info failed, not sent: {self._last_error()}")
+            raise ProtocolError("internal", f"account_info failed, not sent: {self._last_error()}")
         if int(a.login) != int(p["expected_login"]) or str(a.server) != str(p["expected_server"]):
             raise ProtocolError(
                 "account_mismatch",
@@ -393,7 +398,13 @@ class Worker:
         out.append(m.ORDER_FILLING_RETURN)
         return out
 
-    def _send_locked(self, p: dict[str, Any], request: dict[str, Any], fillings: list[int] | None) -> dict[str, Any]:
+    def _send_locked(
+        self,
+        p: dict[str, Any],
+        request: dict[str, Any],
+        fillings: list[int] | None,
+        before_retry: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         """Sends one trade request. Resends ONLY on 10030 with the next filling mode.
 
         The account/connectivity guard runs immediately before EVERY order_send,
@@ -401,6 +412,8 @@ class Worker:
         candidates: list[int | None] = list(fillings) if fillings else [None]
         for i, filling in enumerate(candidates):
             self._guard_trade_locked(p)
+            if i > 0 and before_retry is not None:
+                before_retry(request)  # may raise: nothing more is sent
             req = dict(request)
             if filling is not None:
                 req["type_filling"] = filling
@@ -597,8 +610,9 @@ class Worker:
         with self.mt5_lock:
             self._guard_trade_locked(p)
             pos = self._position_by_ticket_locked(ticket)
-            if volume is not None and volume > float(pos.volume) + 1e-9:
-                raise ProtocolError("bad_request", f"volume {volume} exceeds position volume {pos.volume}")
+            pos_volume = self._market_value(pos.volume, "position volume")
+            if volume is not None and volume > pos_volume + 1e-9:
+                raise ProtocolError("bad_request", f"volume {volume} exceeds position volume {pos_volume}")
             info = self._symbol_info_locked(str(pos.symbol))
             tick = self._tick_locked(str(pos.symbol))
             is_buy = pos.type == m.POSITION_TYPE_BUY
@@ -606,7 +620,7 @@ class Worker:
                 "action": m.TRADE_ACTION_DEAL,
                 "position": ticket,
                 "symbol": str(pos.symbol),
-                "volume": volume if volume is not None else self._market_value(pos.volume, "position volume"),
+                "volume": volume if volume is not None else pos_volume,
                 "type": m.ORDER_TYPE_SELL if is_buy else m.ORDER_TYPE_BUY,
                 "price": self._market_value(tick.bid if is_buy else tick.ask, "price"),
                 "deviation": deviation,
@@ -614,7 +628,14 @@ class Worker:
                 "comment": "mt5-fleet close",
                 "type_time": m.ORDER_TIME_GTC,
             }
-            return self._send_locked(p, request, self._filling_candidates(info))
+
+            def unchanged(_: dict[str, Any]) -> None:
+                # Before a fallback send, the position must still be exactly what we priced.
+                now = self._position_by_ticket_locked(ticket)
+                if now.type != pos.type or str(now.symbol) != str(pos.symbol) or abs(self._market_value(now.volume, "position volume") - pos_volume) > 1e-9:
+                    raise ProtocolError("internal", "position changed between attempts; not sent")
+
+            return self._send_locked(p, request, self._filling_candidates(info), before_retry=unchanged)
 
     def op_cancel_order(self, p: dict[str, Any]) -> dict[str, Any]:
         ticket = _req(p, "ticket", int)
