@@ -260,6 +260,9 @@ enum Pending {
     Symbols,
     Spec,
     Tick,
+    /// A read asked before the connection or account changed. Its answer may be old
+    /// data, so it is ignored. Kept for the read timeout.
+    VoidRead,
     /// The trade op currently in flight.
     Trade {
         batch_id: u64,
@@ -302,6 +305,8 @@ struct Slot {
     attempts: usize,
     /// Set after a permanent failure (bad protocol version); only `Reconnect` clears it.
     halted: bool,
+    /// Login and server of the last snapshot.
+    account: Option<(u64, String)>,
 }
 
 impl Slot {
@@ -325,6 +330,7 @@ impl Slot {
             restart_at: Some(Instant::now()),
             attempts: 0,
             halted: false,
+            account: None,
         }
     }
 
@@ -540,13 +546,14 @@ impl Slot {
             {
                 self.log("worker is slow to answer; market data request dropped");
             }
+            // An offline terminal would answer from its cache, so reads need it online.
             SlotCmd::LoadSymbols => {
-                if self.handshaken() {
+                if self.is_online() {
                     self.request(Op::ListSymbols, None, Pending::Symbols);
                 }
             }
             SlotCmd::LoadMarketData(symbol) => {
-                if self.handshaken() {
+                if self.is_online() {
                     self.request(
                         Op::SymbolSpec {
                             symbol: symbol.clone(),
@@ -567,11 +574,8 @@ impl Slot {
         }
     }
 
-    fn handshaken(&self) -> bool {
-        self.running.as_ref().is_some_and(|r| r.hello_done)
-    }
-
-    fn can_trade(&self) -> bool {
+    /// Handshake done and terminal connected to its trade server.
+    fn is_online(&self) -> bool {
         self.running
             .as_ref()
             .is_some_and(|r| r.hello_done && r.online)
@@ -588,7 +592,7 @@ impl Slot {
             Some(r) if !r.online => return self.fail_queue("not sent: terminal offline"),
             Some(_) => {}
         }
-        debug_assert!(self.can_trade());
+        debug_assert!(self.is_online());
         let q = self.queue.pop_front().expect("non-empty");
         match self.request(
             q.op,
@@ -657,6 +661,11 @@ impl Slot {
                 self.on_connection(connected, reason)
             }
             WorkerMessage::Snapshot { snapshot } => {
+                let id = (snapshot.account.login, snapshot.account.server.clone());
+                if self.account.as_ref() != Some(&id) {
+                    self.void_reads();
+                    self.account = Some(id);
+                }
                 let _ = self.evt.send(FleetEvent::Snapshot {
                     key: self.key(),
                     snapshot,
@@ -669,7 +678,18 @@ impl Slot {
         }
     }
 
+    /// The worker reads and answers in separate steps, so an answer can arrive after a
+    /// reconnect or account switch although it was read before. Never forward those.
+    fn void_reads(&mut self) {
+        for (p, _) in self.pending.values_mut() {
+            if matches!(p, Pending::Symbols | Pending::Spec | Pending::Tick) {
+                *p = Pending::VoidRead;
+            }
+        }
+    }
+
     fn on_connection(&mut self, connected: bool, reason: String) {
+        self.void_reads();
         let (first, hello_done) = match self.running.as_mut() {
             None => return,
             Some(r) => {
@@ -722,6 +742,7 @@ impl Slot {
         };
         match pending {
             Pending::Hello => self.on_hello(outcome),
+            Pending::VoidRead => {}
             Pending::Symbols => match outcome.and_then(|v| decode(results::symbols(v))) {
                 Ok(symbols) => drop(self.evt.send(FleetEvent::Symbols { key, symbols })),
                 Err(e) => self.log(format!("list_symbols failed: {}", e.message)),

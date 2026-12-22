@@ -8,6 +8,8 @@ Behaviour is selected by the name of the directory that contains --path:
   crash2       exits(1) on receiving the 2nd trade op (without answering it)
   hangtrade    never answers trade ops (simulates a stuck order_send)
   offline      terminal initialized but not connected to the trade server
+  latespec     first spec answer is old data that arrives after a reconnect
+  switchspec   first spec answer is old data that arrives after an account switch
   deafreads    stops answering read requests (list_symbols/spec/tick)
 On clean exit (shutdown or EOF) it creates "<dir of --path>/exited" so tests can
 prove no orphan process was left behind. Each received trade op is appended to
@@ -56,6 +58,7 @@ threading.Thread(target=snapshots, daemon=True).start()
 print(f"fake worker mode={mode}", file=sys.stderr, flush=True)
 
 trades = 0
+specs = 0
 for line in sys.stdin:
     req = json.loads(line)
     rid, op = req["id"], req["op"]
@@ -73,9 +76,18 @@ for line in sys.stdin:
     elif op == "list_symbols":
         emit({"type": "response", "id": rid, "result": ["EURUSD", "XAUUSD"]})
     elif op == "symbol_spec":
+        specs += 1
+        old = specs == 1 and mode in ("latespec", "switchspec")
+        if old and mode == "latespec":
+            emit({"type": "connection", "connected": False, "reason": "lost"})
+            emit({"type": "connection", "connected": True, "reason": ""})
+        elif old:
+            time.sleep(0.5)  # at least one snapshot of the first account went out
+            ACCOUNT["login"] = 5000002
+            time.sleep(0.5)  # and one of the second
         emit({"type": "response", "id": rid, "result": {
             "name": req["symbol"], "digits": 5, "point": 1e-5, "volume_min": 0.01, "volume_max": 100.0,
-            "volume_step": 0.01, "tick_value": 1.0, "tick_size": 1e-5, "contract_size": 100000.0}})
+            "volume_step": 0.01, "tick_value": 999.0 if old else 1.0, "tick_size": 1e-5, "contract_size": 100000.0}})
     elif op == "tick":
         emit({"type": "response", "id": rid, "result": {"symbol": req["symbol"], "bid": 1.1, "ask": 1.1002, "time_msc": 1}})
     else:  # trade ops
