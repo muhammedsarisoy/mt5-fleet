@@ -241,25 +241,15 @@ impl FleetApp {
             return;
         };
         let id = AccountId::of(&snap.account);
-        let mut entry = self.cfg.risk_state.get(&id.state_key()).cloned();
+        let mut entry = self.cfg.risk_state.get(&id.state_key(key)).cloned();
         let rules = self.cfg.risk.get(key).cloned();
-        // Rules saved while the terminal was offline bind to the first account seen.
-        let mut rules_match = true;
-        if rules.is_some() && snap.account.login != 0 {
-            let id = AccountId::of(&snap.account);
-            match self.cfg.risk_owner.get(key) {
-                Some(owner) => rules_match = *owner == id,
-                None => {
-                    self.cfg.risk_owner.insert(key.clone(), id);
-                    self.touch_config();
-                }
-            }
-        }
+        // Rules without a known owner never close positions.
+        let rules_match = self.cfg.risk_owner.get(key) == Some(&id);
         let actions = self
             .risk
             .on_snapshot(key, &snap, rules.as_ref(), &mut entry, rules_match);
         if let Some(e) = entry {
-            self.cfg.risk_state.insert(id.state_key(), e);
+            self.cfg.risk_state.insert(id.state_key(key), e);
         }
         for a in actions {
             match a {
@@ -608,6 +598,10 @@ mod tests {
         assert!(rec.batches().is_empty(), "position 8 was never shown");
         app.send_confirmed();
         assert_eq!(rec.batches()[0].len(), 2);
+        assert!(
+            matches!(rec.batches()[0][0].op, Op::ClosePosition { volume: Some(v), .. } if v == 1.0),
+            "manual closes carry the confirmed volume"
+        );
     }
 
     #[test]
@@ -625,7 +619,7 @@ mod tests {
         let (saved, warn) = config::load(&path);
         let _ = std::fs::remove_file(&path);
         assert!(warn.is_none());
-        assert!(saved.risk_state["1@Demo-Server"].is_latched());
+        assert!(saved.risk_state[&owner(1).state_key(&key)].is_latched());
     }
 
     #[test]
@@ -661,9 +655,27 @@ mod tests {
             market_data(&mut app, k, Instant::now());
         }
         let intent = app.ticket.to_intent(0, 20).unwrap();
-        app.open_confirm("t", ConfirmSource::Order(intent, vec![key, key2]));
+        // The skipped twin requires an SL: its rule still protects the shared account.
+        let strict = RiskRules {
+            require_stop_loss: true,
+            ..RiskRules::new(100_000.0)
+        };
+        app.cfg.risk.insert(key2.clone(), strict);
+        app.refresh_risk(&key2);
+        let source = ConfirmSource::Order(intent, vec![key.clone(), key2.clone()]);
+        app.open_confirm("t", source.clone());
+        app.send_confirmed();
+        assert!(rec.batches().is_empty());
+        app.cfg.risk.remove(&key2);
+        app.open_confirm("t", source.clone());
         app.send_confirmed();
         assert_eq!(rec.batches()[0].len(), 1);
+        // A disconnected twin must not shadow the live terminal.
+        app.batches.clear();
+        app.state.accounts.get_mut(&key).unwrap().status.state = ConnState::Failed;
+        app.open_confirm("t", source);
+        app.send_confirmed();
+        assert_eq!(rec.batches()[1][0].key, key2);
     }
 
     #[test]
@@ -700,6 +712,38 @@ mod tests {
     }
 
     #[test]
+    fn rules_without_an_owner_never_flatten() {
+        let (mut app, rec, key) = setup();
+        app.cfg.risk.insert(key.clone(), flatten_rules());
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        snapshot(&mut app, &key, 1, 90_000.0, &[7]);
+        assert!(rec.batches().is_empty());
+    }
+
+    #[test]
+    fn disconnect_drops_market_data_and_empty_list_is_not_loading() {
+        let (mut app, _rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        market_data(&mut app, &key, Instant::now());
+        for state in [ConnState::TerminalOffline, ConnState::Connected] {
+            let status = ConnStatus {
+                state,
+                detail: String::new(),
+            };
+            let key = key.clone();
+            app.on_event(FleetEvent::Status { key, status }, Instant::now());
+        }
+        assert!(app.state.accounts[&key].specs.is_empty());
+        open_order(&mut app, &key);
+        assert!(app.confirm.as_ref().unwrap().loading());
+        let symbols = vec![];
+        let k = key.clone();
+        app.on_event(FleetEvent::Symbols { key: k, symbols }, Instant::now());
+        app.tick_confirm();
+        assert!(!app.confirm.as_ref().unwrap().loading());
+    }
+
+    #[test]
     fn breach_flattens_once_without_dialog() {
         let (mut app, rec, key) = setup();
         app.cfg.risk.insert(key.clone(), flatten_rules());
@@ -710,7 +754,7 @@ mod tests {
         let b = rec.batches();
         assert_eq!(b.len(), 1);
         assert!(matches!(b[0][0].op, Op::ClosePosition { ticket: 7, .. }));
-        assert!(app.cfg.risk_state["1@Demo-Server"].is_latched());
+        assert!(app.cfg.risk_state[&owner(1).state_key(&key)].is_latched());
         // Switching away and back on the same day keeps the latch.
         snapshot(&mut app, &key, 2, 100_000.0, &[]);
         snapshot(&mut app, &key, 1, 93_000.0, &[7]);

@@ -47,6 +47,8 @@ To look around without MT5, run `mt5-fleet.exe --mock` (simulated accounts, noth
 - Risk rules only work while mt5-fleet is running and the terminal is connected. They do not replace a stop loss.
 - Automatic flatten is attempted **once** per breach. If it fails (for example, market closed), it is not retried:
   check the Results window and close the positions yourself.
+- Market orders use the price at execution. The app re-checks price and risk when you press Send, but the allowed
+  slippage is applied to the quote the terminal has a moment later, so a fast market can fill worse than shown.
 - "State unknown" means an order may or may not have reached the terminal. Check the terminal before sending again.
 - Automatic flatten only works on the account its rules were saved for. After logging a terminal into another
   account, review and save the rules again.

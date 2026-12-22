@@ -20,6 +20,8 @@ pub struct AccountView {
     pub snapshot: Option<AccountSnapshot>,
     pub snapshot_at: Option<Instant>,
     pub symbols: Vec<String>,
+    /// The symbol list arrived (it may be empty).
+    pub symbols_loaded: bool,
     pub specs: HashMap<String, SymbolSpec>,
     pub ticks: HashMap<String, (Tick, Instant)>,
     pub selected: bool,
@@ -36,6 +38,7 @@ impl AccountView {
             snapshot: None,
             snapshot_at: None,
             symbols: Vec::new(),
+            symbols_loaded: false,
             specs: HashMap::new(),
             ticks: HashMap::new(),
             selected: false,
@@ -48,6 +51,14 @@ impl AccountView {
 
     pub fn snapshot_age(&self, now: Instant) -> Option<Duration> {
         self.snapshot_at.map(|t| now.saturating_duration_since(t))
+    }
+
+    /// Specs can change while offline, so nothing is reused after a reconnect.
+    fn clear_market_data(&mut self) {
+        self.symbols.clear();
+        self.symbols_loaded = false;
+        self.specs.clear();
+        self.ticks.clear();
     }
 
     /// Connected, with a recent snapshot of a logged-in account.
@@ -133,22 +144,24 @@ impl FleetState {
             .collect()
     }
 
-    /// Among `keys`, terminals logged into an account that an earlier key already
-    /// covers. Maps the duplicate to the label of the terminal that is kept.
-    pub fn duplicates(&self, keys: &[AccountKey]) -> BTreeMap<AccountKey, String> {
+    /// Among the live `keys`, terminals logged into an account that an earlier key already
+    /// covers. Maps the duplicate to the terminal that is kept.
+    pub fn duplicates(
+        &self,
+        keys: &[AccountKey],
+        now: Instant,
+    ) -> BTreeMap<AccountKey, AccountKey> {
         let mut seen: HashMap<(u64, &str), &AccountKey> = HashMap::new();
         let mut out = BTreeMap::new();
         for k in keys {
-            let Some(s) = self.accounts.get(k).and_then(|a| a.snapshot.as_ref()) else {
+            let live = self.accounts.get(k).filter(|a| a.is_live(now));
+            let Some(s) = live.and_then(|a| a.snapshot.as_ref()) else {
                 continue;
             };
-            if s.account.login == 0 {
-                continue;
-            }
             let id = (s.account.login, s.account.server.as_str());
             match seen.get(&id) {
                 Some(first) if *first != k => {
-                    out.insert(k.clone(), self.label(first));
+                    out.insert(k.clone(), (*first).clone());
                 }
                 Some(_) => {}
                 None => {
@@ -178,6 +191,9 @@ impl FleetState {
                     self.push_log(Some(&key), msg, is_error);
                 }
                 if let Some(a) = self.accounts.get_mut(&key) {
+                    if status.state != ConnState::Connected {
+                        a.clear_market_data();
+                    }
                     a.status = status;
                 }
             }
@@ -189,9 +205,7 @@ impl FleetState {
                             || old.account.server != snapshot.account.server
                     });
                     if switched {
-                        a.symbols.clear();
-                        a.specs.clear();
-                        a.ticks.clear();
+                        a.clear_market_data();
                     }
                     a.snapshot = Some(snapshot);
                     a.snapshot_at = Some(now);
@@ -200,6 +214,7 @@ impl FleetState {
             FleetEvent::Symbols { key, symbols } => {
                 if let Some(a) = self.accounts.get_mut(&key) {
                     a.symbols = symbols;
+                    a.symbols_loaded = true;
                 }
             }
             FleetEvent::SymbolSpec { key, spec } => {

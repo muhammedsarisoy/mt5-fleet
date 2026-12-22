@@ -24,7 +24,7 @@ pub struct AppConfig {
     pub risk: BTreeMap<AccountKey, RiskRules>,
     /// Which account each terminal's rules were saved for.
     pub risk_owner: BTreeMap<AccountKey, AccountId>,
-    /// Risk state per account identity (`AccountId::state_key`), not per terminal.
+    /// Risk state per account on a terminal (`AccountId::state_key`).
     pub risk_state: BTreeMap<String, RiskStateEntry>,
     /// Magic number put on orders sent by mt5-fleet.
     pub magic: u64,

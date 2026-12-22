@@ -187,7 +187,26 @@ pub fn build_plan(
         });
     }
     let mut plan = plan_broadcast(intent, &ctxs);
-    let dup = state.duplicates(keys);
+    let dup = state.duplicates(keys, now);
+    // One account, one order: a risk block on any of its terminals blocks it.
+    for (twin, kept) in &dup {
+        let blocked = plan.iter().find_map(|l| match l {
+            PlanLine::Skipped {
+                key,
+                reason: r @ SkipReason::Risk(_),
+            } if key == twin => Some(r.clone()),
+            _ => None,
+        });
+        let line = plan
+            .iter_mut()
+            .find(|l| l.key() == kept && matches!(l, PlanLine::Ready { .. }));
+        if let (Some(reason), Some(line)) = (blocked, line) {
+            *line = PlanLine::Skipped {
+                key: kept.clone(),
+                reason,
+            };
+        }
+    }
     for l in &mut plan {
         let key = l.key().clone();
         if dup.contains_key(&key) {
@@ -201,7 +220,7 @@ pub fn build_plan(
                 reason: SkipReason::SymbolNotFound,
                 ..
             }
-        ) && state.accounts[&key].symbols.is_empty()
+        ) && !state.accounts[&key].symbols_loaded
         {
             // The symbol list has not arrived yet.
             *l = PlanLine::Skipped {

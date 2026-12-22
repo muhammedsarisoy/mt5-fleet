@@ -5,7 +5,7 @@ use fleet_core::model::AccountKey;
 use fleet_core::risk::{BreachAction, Limit, RiskRules, RiskState};
 
 use crate::app::FleetApp;
-use crate::risk_loop::RiskStateEntry;
+use crate::risk_loop::{AccountId, RiskStateEntry};
 use crate::ui::fmt::{level_color, money, AMBER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,6 +142,8 @@ pub struct RiskUi {
     pub form: RiskForm,
     pub error: Option<String>,
     pub confirm_reset: bool,
+    /// Accounts the flatten acknowledgment was given for.
+    ack_scope: Vec<(AccountKey, Option<AccountId>)>,
 }
 
 pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
@@ -166,6 +168,19 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
             load_form(app);
         }
         let key = app.risk_ui.account.clone().unwrap_or(before);
+
+        // The acknowledgment is void once the accounts it would apply to change.
+        let scope: Vec<_> = std::iter::once(key.clone())
+            .chain(app.state.selected_keys())
+            .map(|k| {
+                let id = app.account_id(&k);
+                (k, id)
+            })
+            .collect();
+        if scope != app.risk_ui.ack_scope {
+            app.risk_ui.ack_scope = scope;
+            app.risk_ui.form.flatten_ack = false;
+        }
 
         if let Some(r) = app.risk.report(&key) {
             ui.horizontal(|ui| {
@@ -243,7 +258,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
         }
         ui.separator();
         let id = app.account_id(&key);
-        let entry = id.as_ref().and_then(|i| app.cfg.risk_state.get(&i.state_key())).cloned();
+        let entry = id.as_ref().and_then(|i| app.cfg.risk_state.get(&i.state_key(&key))).cloned();
         if let (Some(id), Some(e)) = (id, entry) {
             if app.cfg.risk.get(&key).is_some_and(|r| r.on_breach == BreachAction::FlattenAndBlock) {
                 if app.cfg.risk_owner.get(&key) != Some(&id) {
@@ -274,7 +289,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                     }
                 }
                 if latched && ui.button("Re-arm auto-flatten").on_hover_text("fires again only after the account has recovered and breaches again").clicked() {
-                    if let Some(e) = app.cfg.risk_state.get_mut(&id.state_key()) {
+                    if let Some(e) = app.cfg.risk_state.get_mut(&id.state_key(&key)) {
                         e.flattened_day = None;
                     }
                     app.touch_config();
@@ -358,7 +373,7 @@ fn save(app: &mut FleetApp, keys: &[AccountKey]) {
 }
 
 fn reset_anchor(app: &mut FleetApp, key: &AccountKey, e: RiskStateEntry) {
-    let Some(state_key) = app.account_id(key).map(|i| i.state_key()) else {
+    let Some(state_key) = app.account_id(key).map(|i| i.state_key(key)) else {
         return;
     };
     if let Some(s) = app

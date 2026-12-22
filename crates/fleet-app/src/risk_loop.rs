@@ -1,7 +1,7 @@
 //! T07: risk enforcement loop. Pure: takes snapshots, returns actions.
 //!
-//! * Keeps one `RiskState` per account (persisted via config), keyed by login +
-//!   server, not by terminal. Switching a terminal between accounts, or removing
+//! * Keeps one `RiskState` per account (persisted via config), keyed by account
+//!   (login + server) and terminal. Switching a terminal between accounts, or removing
 //!   it, never mixes numbers and never loses an account's anchor or latch.
 //! * Logs level transitions (Ok/Warning/Breached).
 //! * `FlattenAndBlock`: on the transition into Breached, emits one `Flatten`
@@ -64,9 +64,10 @@ impl AccountId {
         }
     }
 
-    /// Key of this account's entry in `AppConfig::risk_state`.
-    pub fn state_key(&self) -> String {
-        format!("{}@{}", self.login, self.server)
+    /// Key of this account's entry in `AppConfig::risk_state`. Includes the terminal,
+    /// so two terminals on one account (with different rules) do not disturb each other.
+    pub fn state_key(&self, terminal: &AccountKey) -> String {
+        format!("{}@{}|{terminal}", self.login, self.server)
     }
 }
 

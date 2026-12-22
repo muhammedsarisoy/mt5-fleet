@@ -17,6 +17,8 @@ use fleet_core::protocol::Op;
 use crate::app::{Batch, FleetApp};
 use crate::orders::{build_plan, plan_changed, skip_text};
 
+const QUOTE_WARNING: &str = "WARNING: last quote";
+
 #[derive(Debug, Clone)]
 pub enum ConfirmSource {
     /// New order to several accounts.
@@ -99,7 +101,7 @@ impl FleetApp {
                 .state
                 .accounts
                 .get(k)
-                .is_some_and(|a| a.is_connected() && a.symbols.is_empty())
+                .is_some_and(|a| a.is_connected() && !a.symbols_loaded)
             {
                 self.backend.send(FleetCommand::LoadSymbols(k.clone()));
                 self.last_symbols_request = Some(Instant::now());
@@ -130,7 +132,7 @@ impl FleetApp {
             let Some(a) = self.state.accounts.get(k) else {
                 continue;
             };
-            if a.symbols.is_empty() {
+            if !a.symbols_loaded {
                 self.backend.send(FleetCommand::LoadSymbols(k.clone()));
                 continue;
             }
@@ -202,7 +204,7 @@ impl FleetApp {
                             };
                             let lag = self
                                 .quote_lag(key, symbol)
-                                .map(|s| format!("  ·  WARNING: last quote {s}s old"))
+                                .map(|s| format!("  ·  {QUOTE_WARNING} {s}s old"))
                                 .unwrap_or_default();
                             ConfirmRow {
                                 account: format!("{} ({login} @ {server})", self.state.label(key)),
@@ -228,7 +230,7 @@ impl FleetApp {
                 filter,
                 keys,
             } => {
-                let dup = self.state.duplicates(keys);
+                let dup = self.state.duplicates(keys, now);
                 let snaps: Vec<(&AccountKey, &fleet_core::model::AccountSnapshot)> = keys
                     .iter()
                     .filter(|k| !dup.contains_key(*k))
@@ -238,7 +240,8 @@ impl FleetApp {
                         a.snapshot.as_ref().map(|s| (k, s))
                     })
                     .collect();
-                let exec = bulk_plan(snaps, *action, filter, self.cfg.deviation_points);
+                let mut exec = bulk_plan(snaps, *action, filter, self.cfg.deviation_points);
+                exec.iter_mut().for_each(|e| self.pin_close_volume(e));
                 let mut rows: Vec<ConfirmRow> = exec
                     .iter()
                     .map(|e| ConfirmRow {
@@ -252,7 +255,7 @@ impl FleetApp {
                     if let Some(first) = dup.get(k) {
                         rows.push(ConfirmRow {
                             account: self.state.label(k),
-                            text: format!("skipped: same account as {first}"),
+                            text: format!("skipped: same account as {}", self.state.label(first)),
                             ready: false,
                         });
                     } else if a.is_none_or(|a| !a.is_connected() || a.is_stale(now)) {
@@ -292,7 +295,9 @@ impl FleetApp {
                         ready: ok,
                     });
                     if ok {
-                        exec.push(e.clone());
+                        let mut e = e.clone();
+                        self.pin_close_volume(&mut e);
+                        exec.push(e);
                     }
                 }
                 Built {
@@ -300,6 +305,21 @@ impl FleetApp {
                     exec,
                     plan: Vec::new(),
                 }
+            }
+        }
+    }
+
+    /// Manual closes carry the volume the user saw, so a position that grows after the
+    /// confirmation is never closed beyond it. (Auto-flatten closes everything.)
+    fn pin_close_volume(&self, e: &mut ExecOp) {
+        if let Op::ClosePosition { ticket, volume, .. } = &mut e.op {
+            let snap = self
+                .state
+                .accounts
+                .get(&e.key)
+                .and_then(|a| a.snapshot.as_ref());
+            if let Some(p) = snap.and_then(|s| s.positions.iter().find(|p| p.ticket == *ticket)) {
+                volume.get_or_insert(p.volume);
             }
         }
     }
@@ -381,6 +401,9 @@ impl FleetApp {
             // Rows carry symbol, side and volume, so a grown position counts as a change.
             _ => fresh.exec != c.exec || fresh.rows != c.rows,
         };
+        // A quote that went stale while the dialog was open must be seen first.
+        let warns = |rows: &[ConfirmRow]| rows.iter().any(|r| r.text.contains(QUOTE_WARNING));
+        let changed = changed || (warns(&fresh.rows) && !warns(&c.rows));
         let fresh_loading = fresh.plan.iter().any(|l| {
             matches!(
                 l,
