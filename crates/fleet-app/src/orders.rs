@@ -195,10 +195,12 @@ pub fn build_plan(
         let Some(rules) = cfg.risk.get(twin) else {
             continue;
         };
-        let equity = state.accounts[kept]
-            .snapshot
-            .as_ref()
-            .map_or(0.0, |s| s.account.equity);
+        // Snapshots of the two terminals can differ slightly: use the lower equity.
+        let equity = [twin, kept]
+            .into_iter()
+            .filter_map(|k| state.accounts[k].snapshot.as_ref())
+            .map(|s| s.account.equity)
+            .fold(f64::INFINITY, f64::min);
         for l in &mut plan {
             let PlanLine::Ready { key, stop_risk, .. } = &*l else {
                 continue;

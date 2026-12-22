@@ -796,6 +796,42 @@ mod tests {
     }
 
     #[test]
+    fn every_window_draws() {
+        let (mut app, _rec, key) = setup();
+        app.cfg.risk.insert(key.clone(), flatten_rules());
+        app.cfg.risk_owner.insert(key.clone(), owner(1));
+        snapshot(&mut app, &key, 1, 100_000.0, &[7, 8]);
+        market_data(&mut app, &key, Instant::now());
+        app.state.accounts.get_mut(&key).unwrap().selected = true;
+        open_order(&mut app, &key);
+        app.add_batch(Batch {
+            id: 1,
+            waiting: 1,
+            title: "t".into(),
+        });
+        app.show_terminals = true;
+        app.show_ticket = true;
+        app.show_risk = true;
+        app.show_results = true;
+        app.detail = Some(key);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.top_bar(ctx);
+                ui::log::show(ctx, &app.state);
+                ui::terminals::show(ctx, &mut app);
+                ui::ticket::show(ctx, &mut app);
+                ui::risk::show(ctx, &mut app);
+                ui::results::show(ctx, &mut app);
+                ui::detail::show(ctx, &mut app);
+                ui::confirm::show(ctx, &mut app);
+                app.central(ctx);
+            });
+        }
+        assert!(app.confirm.is_some() && app.detail.is_some());
+    }
+
+    #[test]
     fn breach_flattens_once_without_dialog() {
         let (mut app, rec, key) = setup();
         app.cfg.risk.insert(key.clone(), flatten_rules());
