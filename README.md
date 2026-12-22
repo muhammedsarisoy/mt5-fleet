@@ -4,7 +4,7 @@ Manage several MetaTrader 5 accounts from one native Rust desktop app. See every
 drawdown and positions at a glance. Send one order to many accounts with per-account sizing. Run bulk actions
 (flatten, close side, stop to breakeven). Enforce prop-style risk limits.
 
-> **Status: early development (v0.1, not usable for trading yet).** When it is usable, try it on demo accounts first.
+> **Status: v0.1, feature complete but not yet tested against a live MT5 terminal.** Use demo accounts only.
 > This software can place real orders. You are responsible for every order and for following your broker's or
 > prop firm's rules.
 
@@ -24,7 +24,7 @@ mt5-fleet.exe (Rust, egui) ──JSON lines──► worker.py ──MetaTrader5
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · wire format: [docs/PROTOCOL.md](docs/PROTOCOL.md)
 
-## Features (v1 target)
+## Features
 
 - **Dashboard**: all accounts live, with totals per currency, daily-loss and drawdown bars, and stale/disconnect detection.
 - **Broadcast orders**: market, limit or stop to selected accounts. Lot modes: fixed, equity-proportional, risk-% of
@@ -33,6 +33,26 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · wire format: [docs/PROT
 - **Risk rules per account**: daily loss and max drawdown (static or trailing), max risk per trade, required SL.
   On breach: warn, block new orders, or (opt-in) flatten.
 
+## Install
+
+1. Install Python 3.10+ and run `pip install MetaTrader5`.
+2. Unzip the release and keep `mt5-fleet.exe` and the `worker` folder together.
+3. Set up one MT5 installation per account: [docs/MULTI-TERMINAL.md](docs/MULTI-TERMINAL.md).
+4. Start `mt5-fleet.exe`, open **Terminals…** and add each terminal.
+
+To look around without MT5, run `mt5-fleet.exe --mock` (simulated accounts, nothing is saved).
+
+## Know the limits
+
+- Risk rules only work while mt5-fleet is running and the terminal is connected. They do not replace a stop loss.
+- Automatic flatten is attempted **once** per breach. If it fails (for example, market closed), it is not retried:
+  check the Results window and close the positions yourself.
+- "State unknown" means an order may or may not have reached the terminal. Check the terminal before sending again.
+- Risk tracking is per terminal. Switching a terminal to another account restarts the daily anchor and peak equity,
+  also when you switch back. Automatic flatten stays off until the rules are saved for the new account.
+- The daily anchor is the higher of balance and equity at the first snapshot of the server day. If mt5-fleet starts
+  later in the day, it cannot see losses from before that. Firms also define the daily limit differently.
+
 ## Build
 
 Requirements: Windows, Rust (stable, MSVC), Python 3.10+ with `pip install MetaTrader5`, and one MT5 install per account.
@@ -40,7 +60,7 @@ Requirements: Windows, Rust (stable, MSVC), Python 3.10+ with `pip install MetaT
 ```powershell
 cargo test --workspace
 cargo run -p fleet-app -- --mock   # simulated accounts, no MT5 needed
-cargo build --release
+./scripts/package.ps1              # release zip in dist/
 ```
 
 ## Contributing

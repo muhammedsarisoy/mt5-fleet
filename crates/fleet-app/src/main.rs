@@ -3,6 +3,9 @@
 //! `mt5-fleet --mock` runs with simulated accounts (nothing saved, no MT5 needed).
 //! Without `--mock` it manages the real terminals listed in the config.
 
+// No console window next to the app in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod app;
 mod config;
