@@ -176,6 +176,12 @@ impl FleetState {
         self.accounts.values().filter(|a| a.is_connected()).count()
     }
 
+    /// Market data is accepted only while connected: an offline terminal answers from
+    /// its own cache.
+    fn online_mut(&mut self, key: &AccountKey) -> Option<&mut AccountView> {
+        self.accounts.get_mut(key).filter(|a| a.is_connected())
+    }
+
     /// Applies one backend event. `now` is injected for testability.
     pub fn apply(&mut self, e: FleetEvent, now: Instant) {
         match e {
@@ -191,7 +197,8 @@ impl FleetState {
                     self.push_log(Some(&key), msg, is_error);
                 }
                 if let Some(a) = self.accounts.get_mut(&key) {
-                    if status.state != ConnState::Connected {
+                    let was = a.status.state;
+                    if status.state != ConnState::Connected || was != ConnState::Connected {
                         a.clear_market_data();
                     }
                     a.status = status;
@@ -212,18 +219,18 @@ impl FleetState {
                 }
             }
             FleetEvent::Symbols { key, symbols } => {
-                if let Some(a) = self.accounts.get_mut(&key) {
+                if let Some(a) = self.online_mut(&key) {
                     a.symbols = symbols;
                     a.symbols_loaded = true;
                 }
             }
             FleetEvent::SymbolSpec { key, spec } => {
-                if let Some(a) = self.accounts.get_mut(&key) {
+                if let Some(a) = self.online_mut(&key) {
                     a.specs.insert(spec.name.clone(), spec);
                 }
             }
             FleetEvent::Tick { key, tick } => {
-                if let Some(a) = self.accounts.get_mut(&key) {
+                if let Some(a) = self.online_mut(&key) {
                     a.ticks.insert(tick.symbol.clone(), (tick, now));
                 }
             }

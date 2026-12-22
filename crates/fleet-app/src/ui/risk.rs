@@ -142,7 +142,7 @@ pub struct RiskUi {
     pub form: RiskForm,
     pub error: Option<String>,
     pub confirm_reset: bool,
-    /// Accounts the flatten acknowledgment was given for.
+    /// Accounts the flatten acknowledgment and the reset question refer to.
     ack_scope: Vec<(AccountKey, Option<AccountId>)>,
 }
 
@@ -180,6 +180,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
         if scope != app.risk_ui.ack_scope {
             app.risk_ui.ack_scope = scope;
             app.risk_ui.form.flatten_ack = false;
+            app.risk_ui.confirm_reset = false;
         }
 
         if let Some(r) = app.risk.report(&key) {
@@ -380,9 +381,12 @@ fn reset_anchor(app: &mut FleetApp, key: &AccountKey, e: RiskStateEntry) {
         .state
         .accounts
         .get(key)
+        .filter(|a| a.is_live(std::time::Instant::now()))
         .and_then(|a| a.snapshot.as_ref())
     {
-        let state = RiskState::start(&s.account, s.server_time);
+        let mut state = RiskState::start(&s.account, s.server_time);
+        // The day never steps back, or the flatten latch would be lost.
+        state.day = state.day.max(e.state.day);
         app.cfg
             .risk_state
             .insert(state_key, RiskStateEntry { state, ..e });

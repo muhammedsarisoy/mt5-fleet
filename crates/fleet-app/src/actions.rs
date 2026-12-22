@@ -129,7 +129,7 @@ impl FleetApp {
 
     pub fn request_market_data(&mut self, intent: &OrderIntent, keys: &[AccountKey]) {
         for k in keys {
-            let Some(a) = self.state.accounts.get(k) else {
+            let Some(a) = self.state.accounts.get(k).filter(|a| a.is_connected()) else {
                 continue;
             };
             if !a.symbols_loaded {
@@ -333,11 +333,24 @@ impl FleetApp {
             .get(&e.key)
             .and_then(|a| a.snapshot.as_ref());
         let target = snap.and_then(|s| match &e.op {
-            Op::ClosePosition { ticket, .. } | Op::ModifyPosition { ticket, .. } => s
+            Op::ClosePosition { ticket, .. } => s
                 .positions
                 .iter()
                 .find(|p| p.ticket == *ticket)
                 .map(|p| format!("{:?} {} {}", p.side, p.volume, p.symbol)),
+            // Shows the live stops too, so a stop moved elsewhere counts as a change.
+            Op::ModifyPosition { ticket, .. } => {
+                s.positions.iter().find(|p| p.ticket == *ticket).map(|p| {
+                    format!(
+                        "{:?} {} {}, now SL {}  TP {}",
+                        p.side,
+                        p.volume,
+                        p.symbol,
+                        price_text(&p.sl),
+                        price_text(&p.tp)
+                    )
+                })
+            }
             Op::CancelOrder { ticket } | Op::ModifyOrder { ticket, .. } => s
                 .orders
                 .iter()
@@ -402,8 +415,14 @@ impl FleetApp {
             _ => fresh.exec != c.exec || fresh.rows != c.rows,
         };
         // A quote that went stale while the dialog was open must be seen first.
-        let warns = |rows: &[ConfirmRow]| rows.iter().any(|r| r.text.contains(QUOTE_WARNING));
-        let changed = changed || (warns(&fresh.rows) && !warns(&c.rows));
+        let warned = |r: &&ConfirmRow| r.text.contains(QUOTE_WARNING);
+        let changed = changed
+            || fresh.rows.iter().filter(warned).any(|new| {
+                !c.rows
+                    .iter()
+                    .filter(warned)
+                    .any(|old| old.account == new.account)
+            });
         let fresh_loading = fresh.plan.iter().any(|l| {
             matches!(
                 l,
@@ -501,8 +520,12 @@ fn ticket_exists(s: &fleet_core::model::AccountSnapshot, op: &Op) -> bool {
     }
 }
 
+fn price_text(v: &Option<f64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "none".into())
+}
+
 pub fn describe_op(op: &Op) -> String {
-    let px = |v: &Option<f64>| v.map(|x| x.to_string()).unwrap_or_else(|| "none".into());
+    let px = price_text;
     match op {
         Op::MarketOrder {
             symbol,

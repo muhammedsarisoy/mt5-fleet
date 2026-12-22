@@ -662,6 +662,9 @@ mod tests {
         };
         app.cfg.risk.insert(key2.clone(), strict);
         app.refresh_risk(&key2);
+        // Even with Algo Trading off on the twin.
+        let twin = app.state.accounts.get_mut(&key2).unwrap();
+        twin.snapshot.as_mut().unwrap().account.trade_expert = false;
         let source = ConfirmSource::Order(intent, vec![key.clone(), key2.clone()]);
         app.open_confirm("t", source.clone());
         app.send_confirmed();
@@ -672,6 +675,8 @@ mod tests {
         assert_eq!(rec.batches()[0].len(), 1);
         // A disconnected twin must not shadow the live terminal.
         app.batches.clear();
+        let twin = app.state.accounts.get_mut(&key2).unwrap();
+        twin.snapshot.as_mut().unwrap().account.trade_expert = true;
         app.state.accounts.get_mut(&key).unwrap().status.state = ConnState::Failed;
         app.open_confirm("t", source);
         app.send_confirmed();
@@ -741,6 +746,53 @@ mod tests {
         app.on_event(FleetEvent::Symbols { key: k, symbols }, Instant::now());
         app.tick_confirm();
         assert!(!app.confirm.as_ref().unwrap().loading());
+    }
+
+    #[test]
+    fn stop_moved_elsewhere_must_be_reviewed_again() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        let op = ExecOp {
+            key: key.clone(),
+            expected_login: 1,
+            expected_server: "Demo-Server".into(),
+            op: Op::ModifyPosition {
+                ticket: 7,
+                sl: None,
+                tp: Some(1.2),
+            },
+        };
+        app.open_confirm("tp", ConfirmSource::Ops(vec![op]));
+        let a = app.state.accounts.get_mut(&key).unwrap();
+        a.snapshot.as_mut().unwrap().positions[0].sl = Some(1.09);
+        app.send_confirmed();
+        assert!(rec.batches().is_empty(), "would have removed the new SL");
+    }
+
+    #[test]
+    fn unknown_tick_value_blocks_orders_with_a_stop() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        market_data(&mut app, &key, Instant::now());
+        let a = app.state.accounts.get_mut(&key).unwrap();
+        a.specs.get_mut("EURUSD").unwrap().tick_value = 0.0;
+        open_order(&mut app, &key);
+        app.send_confirmed();
+        assert!(rec.batches().is_empty());
+    }
+
+    #[test]
+    fn market_data_from_an_offline_terminal_is_ignored() {
+        let (mut app, _rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        let status = ConnStatus {
+            state: ConnState::TerminalOffline,
+            detail: String::new(),
+        };
+        let k = key.clone();
+        app.on_event(FleetEvent::Status { key: k, status }, Instant::now());
+        market_data(&mut app, &key, Instant::now());
+        assert!(app.state.accounts[&key].specs.is_empty());
     }
 
     #[test]

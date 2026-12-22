@@ -8,6 +8,7 @@ use fleet_core::plan::{
     plan_broadcast, AccountContext, EntryKind, OrderIntent, PlanLine, SkipReason,
 };
 use fleet_core::protocol::Op;
+use fleet_core::risk::pre_trade_check;
 use fleet_core::sizing::LotMode;
 
 use crate::config::AppConfig;
@@ -188,23 +189,36 @@ pub fn build_plan(
     }
     let mut plan = plan_broadcast(intent, &ctxs);
     let dup = state.duplicates(keys, now);
-    // One account, one order: a risk block on any of its terminals blocks it.
+    // One account, one order: the rules of all its selected terminals apply to it, even
+    // if a twin terminal could not trade itself.
     for (twin, kept) in &dup {
-        let blocked = plan.iter().find_map(|l| match l {
-            PlanLine::Skipped {
-                key,
-                reason: r @ SkipReason::Risk(_),
-            } if key == twin => Some(r.clone()),
-            _ => None,
-        });
-        let line = plan
-            .iter_mut()
-            .find(|l| l.key() == kept && matches!(l, PlanLine::Ready { .. }));
-        if let (Some(reason), Some(line)) = (blocked, line) {
-            *line = PlanLine::Skipped {
-                key: kept.clone(),
-                reason,
+        let Some(rules) = cfg.risk.get(twin) else {
+            continue;
+        };
+        let equity = state.accounts[kept]
+            .snapshot
+            .as_ref()
+            .map_or(0.0, |s| s.account.equity);
+        for l in &mut plan {
+            let PlanLine::Ready { key, stop_risk, .. } = &*l else {
+                continue;
             };
+            if key != kept {
+                continue;
+            }
+            let block = match risk.report(twin) {
+                Some(r) => pre_trade_check(rules, r, equity, *stop_risk)
+                    .err()
+                    .map(|b| b.to_string()),
+                None => Some("no current risk data".into()),
+            };
+            if let Some(b) = block {
+                let why = format!("{b} (rule of {})", state.label(twin));
+                *l = PlanLine::Skipped {
+                    key: kept.clone(),
+                    reason: SkipReason::Risk(why),
+                };
+            }
         }
     }
     for l in &mut plan {
