@@ -684,6 +684,36 @@ mod tests {
     }
 
     #[test]
+    fn twin_risk_limit_uses_the_lower_equity() {
+        let (mut app, rec, key) = setup();
+        let t = TerminalRef::new(r"C:\MT5\B\terminal64.exe", "B", true);
+        let key2 = t.key.clone();
+        app.add_terminal(t);
+        let status = ConnStatus {
+            state: ConnState::Connected,
+            detail: String::new(),
+        };
+        let k = key2.clone();
+        app.on_event(FleetEvent::Status { key: k, status }, Instant::now());
+        let rules = RiskRules {
+            max_risk_per_trade_pct: Some(1.0),
+            ..RiskRules::new(100_000.0)
+        };
+        app.cfg.risk.insert(key2.clone(), rules);
+        for (k, equity) in [(&key, 100_000.0), (&key2, 90_000.0)] {
+            snapshot(&mut app, k, 1, equity, &[]);
+            market_data(&mut app, k, Instant::now());
+        }
+        // 500 points x 1.9 lots = 950: under 1% of 100k, over 1% of 90k.
+        app.ticket.sl = "1.0950".into();
+        app.ticket.lots = "1.9".into();
+        let intent = app.ticket.to_intent(0, 20).unwrap();
+        app.open_confirm("t", ConfirmSource::Order(intent, vec![key, key2]));
+        app.send_confirmed();
+        assert!(rec.batches().is_empty());
+    }
+
+    #[test]
     fn rules_without_a_report_block_orders() {
         let (mut app, rec, key) = setup();
         snapshot(&mut app, &key, 1, 100_000.0, &[]);
