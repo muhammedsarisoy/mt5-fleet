@@ -35,7 +35,7 @@ pub fn bar(ui: &mut egui::Ui, app: &mut FleetApp) {
     let mut chosen: Option<(&str, BulkAction, Option<Side>)> = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Bulk ({} selected):", selected.len()));
-        let enabled = !selected.is_empty() && app.inflight.is_none() && app.confirm.is_none();
+        let enabled = !selected.is_empty() && !app.busy() && app.confirm.is_none();
         ui.add_enabled_ui(enabled, |ui| {
             if ui.button("Close all").clicked() {
                 chosen = Some(("Close all positions", BulkAction::ClosePositions, None));

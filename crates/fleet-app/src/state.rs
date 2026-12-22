@@ -50,6 +50,13 @@ impl AccountView {
         self.snapshot_at.map(|t| now.saturating_duration_since(t))
     }
 
+    /// Connected, with a recent snapshot of a logged-in account.
+    pub fn is_live(&self, now: Instant) -> bool {
+        self.is_connected()
+            && !self.is_stale(now)
+            && self.snapshot.as_ref().is_some_and(|s| s.account.login != 0)
+    }
+
     pub fn is_stale(&self, now: Instant) -> bool {
         self.snapshot_age(now).is_none_or(|a| a > STALE_AFTER)
     }
@@ -126,6 +133,32 @@ impl FleetState {
             .collect()
     }
 
+    /// Among `keys`, terminals logged into an account that an earlier key already
+    /// covers. Maps the duplicate to the label of the terminal that is kept.
+    pub fn duplicates(&self, keys: &[AccountKey]) -> BTreeMap<AccountKey, String> {
+        let mut seen: HashMap<(u64, &str), &AccountKey> = HashMap::new();
+        let mut out = BTreeMap::new();
+        for k in keys {
+            let Some(s) = self.accounts.get(k).and_then(|a| a.snapshot.as_ref()) else {
+                continue;
+            };
+            if s.account.login == 0 {
+                continue;
+            }
+            let id = (s.account.login, s.account.server.as_str());
+            match seen.get(&id) {
+                Some(first) if *first != k => {
+                    out.insert(k.clone(), self.label(first));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(id, k);
+                }
+            }
+        }
+        out
+    }
+
     pub fn connected_count(&self) -> usize {
         self.accounts.values().filter(|a| a.is_connected()).count()
     }
@@ -150,6 +183,16 @@ impl FleetState {
             }
             FleetEvent::Snapshot { key, snapshot } => {
                 if let Some(a) = self.accounts.get_mut(&key) {
+                    // Symbols, specs and ticks belong to one account.
+                    let switched = a.snapshot.as_ref().is_some_and(|old| {
+                        old.account.login != snapshot.account.login
+                            || old.account.server != snapshot.account.server
+                    });
+                    if switched {
+                        a.symbols.clear();
+                        a.specs.clear();
+                        a.ticks.clear();
+                    }
                     a.snapshot = Some(snapshot);
                     a.snapshot_at = Some(now);
                 }

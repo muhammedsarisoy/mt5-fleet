@@ -14,13 +14,18 @@ use crate::risk_loop::{AccountId, RiskAction, RiskTracker};
 use crate::state::FleetState;
 use crate::ui;
 
-/// A batch that was sent and is still waiting for results.
+/// A batch that was sent. `waiting` counts the results still to come.
 #[derive(Debug, Clone)]
-pub struct Inflight {
-    pub batch_id: u64,
-    pub expected: usize,
+pub struct Batch {
+    pub id: u64,
+    pub waiting: usize,
     pub title: String,
 }
+
+/// Finished batches kept for the results window.
+const FINISHED_BATCHES: usize = 5;
+/// Delay before a failed config save is tried again.
+const SAVE_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -43,9 +48,8 @@ pub struct FleetApp {
     pub risk: RiskTracker,
     pub confirm: Option<Confirm>,
     pub next_batch: u64,
-    pub inflight: Option<Inflight>,
-    /// Batch shown in the results window.
-    pub results_batch: Option<(u64, String)>,
+    /// Running batches and the last finished ones, oldest first.
+    pub batches: Vec<Batch>,
     pub show_results: bool,
     pub last_md_request: Option<Instant>,
     pub last_symbols_request: Option<Instant>,
@@ -79,8 +83,7 @@ impl FleetApp {
             risk: RiskTracker::default(),
             confirm: None,
             next_batch: 0,
-            inflight: None,
-            results_batch: None,
+            batches: Vec::new(),
             show_results: false,
             last_md_request: None,
             last_symbols_request: None,
@@ -97,6 +100,27 @@ impl FleetApp {
             app.backend.send(FleetCommand::AddTerminal(t));
         }
         app
+    }
+
+    /// Any batch still waiting for results? Manual sends are blocked meanwhile.
+    pub fn busy(&self) -> bool {
+        self.batches.iter().any(|b| b.waiting > 0)
+    }
+
+    pub fn add_batch(&mut self, batch: Batch) {
+        self.batches.push(batch);
+        let mut finished = self.batches.iter().filter(|b| b.waiting == 0).count();
+        self.batches.retain(|b| {
+            let drop = b.waiting == 0 && finished > FINISHED_BATCHES;
+            finished -= usize::from(drop);
+            !drop
+        });
+    }
+
+    /// Identity of the account last seen on a terminal.
+    pub fn account_id(&self, key: &AccountKey) -> Option<AccountId> {
+        let s = self.state.accounts.get(key)?.snapshot.as_ref()?;
+        (s.account.login != 0).then(|| AccountId::of(&s.account))
     }
 
     /// Mark config changed; it is saved ~1 s later (debounced).
@@ -119,6 +143,7 @@ impl FleetApp {
             if let Err(e) = config::save(p, &self.cfg) {
                 self.state
                     .push_log(None, format!("saving config failed: {e}"), true);
+                self.dirty_since = Some(Instant::now() + SAVE_RETRY);
             }
         }
     }
@@ -140,7 +165,6 @@ impl FleetApp {
 
     pub fn remove_terminal(&mut self, key: &str) {
         self.cfg.terminals.retain(|t| t.key != key);
-        self.cfg.risk_state.remove(key);
         self.risk.forget(&key.to_string());
         if self.detail.as_deref() == Some(key) {
             self.detail = None;
@@ -184,20 +208,25 @@ impl FleetApp {
             _ => None,
         };
         if let FleetEvent::OpResult { batch_id, .. } = &e {
-            if let Some(f) = &mut self.inflight {
-                if f.batch_id == *batch_id {
-                    f.expected = f.expected.saturating_sub(1);
-                }
+            if let Some(b) = self.batches.iter_mut().find(|b| b.id == *batch_id) {
+                b.waiting = b.waiting.saturating_sub(1);
             }
         }
         self.state.apply(e, now);
-        if self.inflight.as_ref().is_some_and(|f| f.expected == 0) {
-            if let Some(f) = self.inflight.take() {
-                self.results_batch = Some((f.batch_id, f.title));
-            }
-        }
         if let Some(key) = snapshot_key {
             self.run_risk(&key);
+        }
+    }
+
+    /// Re-evaluates right after the rules or the anchor changed, so no order can be
+    /// checked against an old report. Without live data the report is dropped, which
+    /// blocks new orders until the next snapshot.
+    pub fn refresh_risk(&mut self, key: &AccountKey) {
+        let now = Instant::now();
+        if self.state.accounts.get(key).is_some_and(|a| a.is_live(now)) {
+            self.run_risk(key);
+        } else {
+            self.risk.forget(key);
         }
     }
 
@@ -211,7 +240,8 @@ impl FleetApp {
         else {
             return;
         };
-        let mut entry = self.cfg.risk_state.get(key).cloned();
+        let id = AccountId::of(&snap.account);
+        let mut entry = self.cfg.risk_state.get(&id.state_key()).cloned();
         let rules = self.cfg.risk.get(key).cloned();
         // Rules saved while the terminal was offline bind to the first account seen.
         let mut rules_match = true;
@@ -229,7 +259,7 @@ impl FleetApp {
             .risk
             .on_snapshot(key, &snap, rules.as_ref(), &mut entry, rules_match);
         if let Some(e) = entry {
-            self.cfg.risk_state.insert(key.clone(), e);
+            self.cfg.risk_state.insert(id.state_key(), e);
         }
         for a in actions {
             match a {
@@ -238,7 +268,14 @@ impl FleetApp {
                     message,
                     is_error,
                 } => self.state.push_log(Some(&key), message, is_error),
-                RiskAction::Flatten { key } => self.auto_flatten(&key),
+                RiskAction::Flatten { key } => {
+                    // The latch must be on disk before anything is sent, so a crash
+                    // cannot repeat the flatten. A failed save is logged, but does not
+                    // stop the protective close.
+                    self.touch_config();
+                    self.save_if_due(true);
+                    self.auto_flatten(&key);
+                }
                 RiskAction::StateChanged => self.touch_config(),
             }
         }
@@ -507,6 +544,13 @@ mod tests {
         }
     }
 
+    fn owner(login: u64) -> AccountId {
+        AccountId {
+            login,
+            server: "Demo-Server".into(),
+        }
+    }
+
     fn open_order(app: &mut FleetApp, key: &AccountKey) {
         app.ticket.sl = "1.0950".into();
         let intent = app.ticket.to_intent(0, 20).unwrap();
@@ -567,28 +611,117 @@ mod tests {
     }
 
     #[test]
+    fn latch_is_on_disk_before_the_flatten_is_sent() {
+        let (mut app, rec, key) = setup();
+        let path = std::env::temp_dir()
+            .join(format!("mt5fleet-latch-{}", std::process::id()))
+            .join("config.json");
+        app.cfg_path = Some(path.clone());
+        app.cfg.risk.insert(key.clone(), flatten_rules());
+        app.cfg.risk_owner.insert(key.clone(), owner(1));
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        snapshot(&mut app, &key, 1, 94_000.0, &[7]);
+        assert_eq!(rec.batches().len(), 1);
+        let (saved, warn) = config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(warn.is_none());
+        assert!(saved.risk_state["1@Demo-Server"].is_latched());
+    }
+
+    #[test]
+    fn grown_position_must_be_reviewed_again() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        let source = ConfirmSource::Bulk {
+            action: BulkAction::ClosePositions,
+            filter: BulkFilter::default(),
+            keys: vec![key.clone()],
+        };
+        app.open_confirm("close", source);
+        let a = app.state.accounts.get_mut(&key).unwrap();
+        a.snapshot.as_mut().unwrap().positions[0].volume = 2.0;
+        app.send_confirmed();
+        assert!(rec.batches().is_empty(), "same ticket, bigger position");
+    }
+
+    #[test]
+    fn same_account_on_two_terminals_gets_one_order() {
+        let (mut app, rec, key) = setup();
+        let t = TerminalRef::new(r"C:\MT5\B\terminal64.exe", "B", true);
+        let key2 = t.key.clone();
+        app.add_terminal(t);
+        let status = ConnStatus {
+            state: ConnState::Connected,
+            detail: String::new(),
+        };
+        let k = key2.clone();
+        app.on_event(FleetEvent::Status { key: k, status }, Instant::now());
+        for k in [&key, &key2] {
+            snapshot(&mut app, k, 1, 100_000.0, &[]);
+            market_data(&mut app, k, Instant::now());
+        }
+        let intent = app.ticket.to_intent(0, 20).unwrap();
+        app.open_confirm("t", ConfirmSource::Order(intent, vec![key, key2]));
+        app.send_confirmed();
+        assert_eq!(rec.batches()[0].len(), 1);
+    }
+
+    #[test]
+    fn rules_without_a_report_block_orders() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        market_data(&mut app, &key, Instant::now());
+        app.cfg.risk.insert(key.clone(), RiskRules::new(100_000.0));
+        open_order(&mut app, &key);
+        app.send_confirmed();
+        assert!(rec.batches().is_empty());
+    }
+
+    #[test]
+    fn preview_before_symbols_arrive_keeps_loading() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        open_order(&mut app, &key);
+        assert!(app.confirm.as_ref().unwrap().loading());
+        market_data(&mut app, &key, Instant::now());
+        app.tick_confirm();
+        app.send_confirmed();
+        assert_eq!(rec.batches().len(), 1);
+    }
+
+    #[test]
+    fn account_switch_drops_market_data() {
+        let (mut app, _rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        market_data(&mut app, &key, Instant::now());
+        snapshot(&mut app, &key, 2, 100_000.0, &[]);
+        let a = &app.state.accounts[&key];
+        assert!(a.symbols.is_empty() && a.specs.is_empty() && a.ticks.is_empty());
+    }
+
+    #[test]
     fn breach_flattens_once_without_dialog() {
         let (mut app, rec, key) = setup();
         app.cfg.risk.insert(key.clone(), flatten_rules());
+        app.cfg.risk_owner.insert(key.clone(), owner(1));
         snapshot(&mut app, &key, 1, 100_000.0, &[7]);
-        assert_eq!(app.cfg.risk_owner[&key].login, 1);
         snapshot(&mut app, &key, 1, 94_000.0, &[7]);
         snapshot(&mut app, &key, 1, 93_000.0, &[7]);
         let b = rec.batches();
         assert_eq!(b.len(), 1);
         assert!(matches!(b[0][0].op, Op::ClosePosition { ticket: 7, .. }));
-        assert!(app.cfg.risk_state[&key].is_latched());
+        assert!(app.cfg.risk_state["1@Demo-Server"].is_latched());
+        // Switching away and back on the same day keeps the latch.
+        snapshot(&mut app, &key, 2, 100_000.0, &[]);
+        snapshot(&mut app, &key, 1, 93_000.0, &[7]);
+        assert_eq!(rec.batches().len(), 1);
     }
 
     #[test]
     fn rules_saved_for_another_account_never_close_positions() {
         let (mut app, rec, key) = setup();
         app.cfg.risk.insert(key.clone(), flatten_rules());
-        let owner = AccountId {
-            login: 1,
-            server: "Demo-Server".into(),
-        };
-        app.cfg.risk_owner.insert(key.clone(), owner);
+        app.cfg.risk_owner.insert(key.clone(), owner(1));
         snapshot(&mut app, &key, 2, 100_000.0, &[7]);
         snapshot(&mut app, &key, 2, 50_000.0, &[7]);
         assert!(rec.batches().is_empty());

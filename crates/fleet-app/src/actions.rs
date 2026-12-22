@@ -14,7 +14,7 @@ use fleet_core::model::AccountKey;
 use fleet_core::plan::{OrderIntent, PlanLine, SkipReason};
 use fleet_core::protocol::Op;
 
-use crate::app::FleetApp;
+use crate::app::{Batch, FleetApp};
 use crate::orders::{build_plan, plan_changed, skip_text};
 
 #[derive(Debug, Clone)]
@@ -178,6 +178,9 @@ impl FleetApp {
                     .map(|l| match l {
                         PlanLine::Ready {
                             key,
+                            login,
+                            server,
+                            symbol,
                             entry_price,
                             stop_risk,
                             op,
@@ -197,10 +200,14 @@ impl FleetApp {
                                 Some(r) => format!("SL risk {r:.2}"),
                                 None => "no SL".into(),
                             };
+                            let lag = self
+                                .quote_lag(key, symbol)
+                                .map(|s| format!("  ·  WARNING: last quote {s}s old"))
+                                .unwrap_or_default();
                             ConfirmRow {
-                                account: self.state.label(key),
+                                account: format!("{} ({login} @ {server})", self.state.label(key)),
                                 text: format!(
-                                    "{}  ·  entry ~{entry_price}  ·  {risk}",
+                                    "{}  ·  entry ~{entry_price}  ·  {risk}{lag}",
                                     describe_op(op)
                                 ),
                                 ready: true,
@@ -221,8 +228,10 @@ impl FleetApp {
                 filter,
                 keys,
             } => {
+                let dup = self.state.duplicates(keys);
                 let snaps: Vec<(&AccountKey, &fleet_core::model::AccountSnapshot)> = keys
                     .iter()
+                    .filter(|k| !dup.contains_key(*k))
                     .filter_map(|k| {
                         let a = self.state.accounts.get(k)?;
                         (a.is_connected() && !a.is_stale(now)).then_some(())?;
@@ -234,13 +243,19 @@ impl FleetApp {
                     .iter()
                     .map(|e| ConfirmRow {
                         account: self.state.label(&e.key),
-                        text: describe_op(&e.op),
+                        text: self.describe_exec(e),
                         ready: true,
                     })
                     .collect();
                 for k in keys {
                     let a = self.state.accounts.get(k);
-                    if a.is_none_or(|a| !a.is_connected() || a.is_stale(now)) {
+                    if let Some(first) = dup.get(k) {
+                        rows.push(ConfirmRow {
+                            account: self.state.label(k),
+                            text: format!("skipped: same account as {first}"),
+                            ready: false,
+                        });
+                    } else if a.is_none_or(|a| !a.is_connected() || a.is_stale(now)) {
                         rows.push(ConfirmRow {
                             account: self.state.label(k),
                             text: "skipped: not connected or data stale".into(),
@@ -270,7 +285,7 @@ impl FleetApp {
                     rows.push(ConfirmRow {
                         account: self.state.label(&e.key),
                         text: if ok {
-                            describe_op(&e.op)
+                            self.describe_exec(e)
                         } else {
                             format!("skipped: {} no longer valid", describe_op(&e.op))
                         },
@@ -287,6 +302,41 @@ impl FleetApp {
                 }
             }
         }
+    }
+
+    /// `describe_op` plus what the ticket refers to right now (side, volume, symbol).
+    fn describe_exec(&self, e: &ExecOp) -> String {
+        let text = describe_op(&e.op);
+        let snap = self
+            .state
+            .accounts
+            .get(&e.key)
+            .and_then(|a| a.snapshot.as_ref());
+        let target = snap.and_then(|s| match &e.op {
+            Op::ClosePosition { ticket, .. } | Op::ModifyPosition { ticket, .. } => s
+                .positions
+                .iter()
+                .find(|p| p.ticket == *ticket)
+                .map(|p| format!("{:?} {} {}", p.side, p.volume, p.symbol)),
+            Op::CancelOrder { ticket } | Op::ModifyOrder { ticket, .. } => s
+                .orders
+                .iter()
+                .find(|o| o.ticket == *ticket)
+                .map(|o| format!("{:?} {} {} @ {}", o.kind, o.volume, o.symbol, o.price)),
+            _ => None,
+        });
+        match target {
+            Some(t) => format!("{text}  ·  {t}"),
+            None => text,
+        }
+    }
+
+    /// Seconds the last quote is behind the trade server clock, if notable. The market
+    /// may be closed or the symbol illiquid, so this warns instead of blocking.
+    fn quote_lag(&self, key: &AccountKey, symbol: &str) -> Option<i64> {
+        let a = self.state.accounts.get(key)?;
+        let lag = a.snapshot.as_ref()?.server_time - a.ticks.get(symbol)?.0.time_msc / 1000;
+        (lag > 30).then_some(lag)
     }
 
     /// Called every frame while the dialog is open: keeps prices fresh for the re-check
@@ -317,7 +367,7 @@ impl FleetApp {
 
     /// The user pressed Send. Rebuild, compare, then execute or ask again.
     pub fn send_confirmed(&mut self) {
-        if self.inflight.is_some() {
+        if self.busy() {
             return;
         }
         let Some(c) = self.confirm.clone() else {
@@ -325,8 +375,11 @@ impl FleetApp {
         };
         let fresh = self.build(&c.source);
         let changed = match &c.source {
-            ConfirmSource::Order(..) => plan_changed(&c.plan, &fresh.plan),
-            _ => fresh.exec != c.exec,
+            ConfirmSource::Order(..) => plan_changed(&c.plan, &fresh.plan, |k, sym| {
+                Some(self.state.accounts.get(k)?.specs.get(sym)?.point)
+            }),
+            // Rows carry symbol, side and volume, so a grown position counts as a change.
+            _ => fresh.exec != c.exec || fresh.rows != c.rows,
         };
         let fresh_loading = fresh.plan.iter().any(|l| {
             matches!(
@@ -378,9 +431,9 @@ impl FleetApp {
             false,
         );
         self.backend.send(FleetCommand::Execute { batch_id, ops });
-        self.inflight = Some(crate::app::Inflight {
-            batch_id,
-            expected: count,
+        self.add_batch(Batch {
+            id: batch_id,
+            waiting: count,
             title,
         });
         self.show_results = true;
@@ -408,16 +461,8 @@ impl FleetApp {
             return;
         }
         let title = format!("AUTO-FLATTEN {}", self.state.label(key));
-        if self.inflight.is_some() {
-            // Never wait on the UI for a risk action: send as its own batch anyway.
-            self.next_batch += 1;
-            let batch_id = self.next_batch;
-            self.backend.send(FleetCommand::Execute { batch_id, ops });
-            self.state
-                .push_log(Some(key), format!("#{batch_id} {title} sent"), true);
-        } else {
-            self.execute(ops, title);
-        }
+        // Never waits for a running batch: risk actions go out immediately.
+        self.execute(ops, title);
     }
 }
 

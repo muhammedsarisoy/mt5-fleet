@@ -53,6 +53,8 @@ pub enum SkipReason {
     NotConnected,
     TradingDisabled,
     AlgoTradingOff,
+    /// Another selected terminal is logged into the same account.
+    DuplicateAccount,
     SymbolNotFound,
     /// Spec or tick for the symbol not fetched yet; bridge should fetch and re-plan.
     MissingMarketData,

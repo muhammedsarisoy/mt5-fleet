@@ -4,7 +4,10 @@
 use std::time::{Duration, Instant};
 
 use fleet_core::model::{AccountKey, Side};
-use fleet_core::plan::{plan_broadcast, AccountContext, EntryKind, OrderIntent, PlanLine};
+use fleet_core::plan::{
+    plan_broadcast, AccountContext, EntryKind, OrderIntent, PlanLine, SkipReason,
+};
+use fleet_core::protocol::Op;
 use fleet_core::sizing::LotMode;
 
 use crate::config::AppConfig;
@@ -167,7 +170,10 @@ pub fn build_plan(
             .map(|(t, _)| t);
         ctxs.push(AccountContext {
             key: k,
-            connected: a.is_connected() && snap_ok,
+            // Rules without a current report cannot be checked: treat as not ready.
+            connected: a.is_connected()
+                && snap_ok
+                && (!cfg.risk.contains_key(*k) || risk.report(k).is_some()),
             account,
             symbols: if a.symbols.is_empty() {
                 &empty
@@ -180,41 +186,100 @@ pub fn build_plan(
             report: risk.report(k),
         });
     }
-    plan_broadcast(intent, &ctxs)
-}
-
-/// What must be identical between the plan the user confirmed and the plan
-/// about to be sent: which accounts receive it, symbol, volume and (pending)
-/// price. Market entry prices move every tick and are bounded by deviation.
-pub fn plan_changed(shown: &[PlanLine], fresh: &[PlanLine]) -> bool {
-    fn sig(l: &PlanLine) -> Option<(String, u64, String, String, String)> {
-        match l {
-            PlanLine::Ready {
+    let mut plan = plan_broadcast(intent, &ctxs);
+    let dup = state.duplicates(keys);
+    for l in &mut plan {
+        let key = l.key().clone();
+        if dup.contains_key(&key) {
+            *l = PlanLine::Skipped {
                 key,
-                login,
-                symbol,
-                volume,
-                op,
+                reason: SkipReason::DuplicateAccount,
+            };
+        } else if matches!(
+            l,
+            PlanLine::Skipped {
+                reason: SkipReason::SymbolNotFound,
                 ..
-            } => {
-                let price = match op {
-                    fleet_core::protocol::Op::PendingOrder { price, .. } => format!("{price:.10}"),
-                    _ => String::new(),
-                };
-                Some((
-                    key.clone(),
-                    *login,
-                    symbol.clone(),
-                    format!("{volume:.8}"),
-                    price,
-                ))
             }
-            PlanLine::Skipped { .. } => None,
+        ) && state.accounts[&key].symbols.is_empty()
+        {
+            // The symbol list has not arrived yet.
+            *l = PlanLine::Skipped {
+                key,
+                reason: SkipReason::MissingMarketData,
+            };
         }
     }
-    let a: Vec<_> = shown.iter().filter_map(sig).collect();
-    let b: Vec<_> = fresh.iter().filter_map(sig).collect();
-    a != b
+    plan
+}
+
+/// True when the plan about to be sent is not what the user confirmed. Accounts,
+/// symbol, volume, stops and pending prices must be identical. Market entries move
+/// all the time, so they may drift by the order's own deviation, and the stop-loss
+/// risk may grow by at most `MAX_RISK_GROWTH`. `point` gives a symbol's point size.
+pub fn plan_changed(
+    shown: &[PlanLine],
+    fresh: &[PlanLine],
+    point: impl Fn(&AccountKey, &str) -> Option<f64>,
+) -> bool {
+    let ready = |p: &[PlanLine]| -> Vec<PlanLine> {
+        p.iter()
+            .filter(|l| matches!(l, PlanLine::Ready { .. }))
+            .cloned()
+            .collect()
+    };
+    let (a, b) = (ready(shown), ready(fresh));
+    a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| line_changed(x, y, &point))
+}
+
+/// Stop-loss risk may be up to this factor of the confirmed one.
+const MAX_RISK_GROWTH: f64 = 1.1;
+
+fn line_changed(
+    shown: &PlanLine,
+    fresh: &PlanLine,
+    point: &impl Fn(&AccountKey, &str) -> Option<f64>,
+) -> bool {
+    let (
+        PlanLine::Ready {
+            key,
+            login,
+            server,
+            symbol,
+            entry_price,
+            stop_risk,
+            op,
+            ..
+        },
+        PlanLine::Ready {
+            key: key2,
+            login: login2,
+            server: server2,
+            entry_price: entry2,
+            stop_risk: risk2,
+            op: op2,
+            ..
+        },
+    ) = (shown, fresh)
+    else {
+        return true;
+    };
+    if (key, login, server) != (key2, login2, server2) || op != op2 {
+        return true;
+    }
+    let deviation = match op {
+        Op::MarketOrder {
+            deviation_points, ..
+        } => f64::from(*deviation_points),
+        _ => 0.0,
+    };
+    let p = point(key, symbol).unwrap_or(0.0);
+    let moved = (entry_price - entry2).abs() > (deviation + 0.5) * p + 1e-12;
+    let riskier = match (stop_risk, risk2) {
+        (Some(a), Some(b)) => *b > a * MAX_RISK_GROWTH + 1e-9,
+        (a, b) => a.is_some() != b.is_some(),
+    };
+    moved || riskier
 }
 
 /// Plain-language skip reason for the confirm dialog.
@@ -224,6 +289,7 @@ pub fn skip_text(r: &fleet_core::plan::SkipReason) -> String {
         NotConnected => "not connected or data stale".into(),
         TradingDisabled => "trading disabled on this account".into(),
         AlgoTradingOff => "Algo Trading is off in the terminal".into(),
+        DuplicateAccount => "same account as another selected terminal".into(),
         SymbolNotFound => "symbol not available".into(),
         MissingMarketData => "loading prices…".into(),
         InvalidStops(e) => format!("invalid stops: {e}"),
@@ -235,7 +301,6 @@ pub fn skip_text(r: &fleet_core::plan::SkipReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleet_core::protocol::Op;
 
     #[test]
     fn form_to_intent() {
@@ -308,7 +373,7 @@ mod tests {
             volume: 1.0,
             sl: None,
             tp: None,
-            deviation_points: 0,
+            deviation_points: 20,
             magic: 0,
             comment: String::new(),
         }
@@ -323,19 +388,57 @@ mod tests {
                 reason: fleet_core::plan::SkipReason::MissingMarketData,
             },
         ];
-        let mut moved_entry = a.clone();
-        if let PlanLine::Ready { entry_price, .. } = &mut moved_entry[0] {
-            *entry_price = 1.2;
-        }
+        let point = |_: &AccountKey, _: &str| Some(0.00001);
+        let with = |entry: f64, risk: Option<f64>| {
+            let mut p = a.clone();
+            if let PlanLine::Ready {
+                entry_price,
+                stop_risk,
+                ..
+            } = &mut p[0]
+            {
+                *entry_price = entry;
+                *stop_risk = risk;
+            }
+            p
+        };
         assert!(
-            !plan_changed(&a, &moved_entry),
-            "market entry moves are fine"
+            !plan_changed(&a, &with(1.10015, None), point),
+            "in deviation"
         );
-        let bigger = vec![ready("a", 2.0, market()), a[1].clone()];
-        assert!(plan_changed(&a, &bigger));
+        assert!(
+            plan_changed(&a, &with(1.105, None), point),
+            "price ran away"
+        );
+        let risk = |r| with(1.1, Some(r));
+        assert!(!plan_changed(&risk(100.0), &risk(105.0), point));
+        assert!(plan_changed(&risk(100.0), &risk(120.0), point));
+        let mut other_server = a.clone();
+        if let PlanLine::Ready { server, .. } = &mut other_server[0] {
+            *server = "Other".into();
+        }
+        assert!(plan_changed(&a, &other_server, point));
+        let bigger = vec![
+            ready(
+                "a",
+                2.0,
+                Op::MarketOrder {
+                    symbol: "EURUSD".into(),
+                    side: Side::Buy,
+                    volume: 2.0,
+                    sl: None,
+                    tp: None,
+                    deviation_points: 20,
+                    magic: 0,
+                    comment: String::new(),
+                },
+            ),
+            a[1].clone(),
+        ];
+        assert!(plan_changed(&a, &bigger, point));
         let b_now_ready = vec![a[0].clone(), ready("b", 1.0, market())];
         assert!(
-            plan_changed(&a, &b_now_ready),
+            plan_changed(&a, &b_now_ready, point),
             "a new receiving account must be confirmed"
         );
     }

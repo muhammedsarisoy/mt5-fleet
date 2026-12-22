@@ -1,13 +1,14 @@
 //! T07: risk enforcement loop. Pure: takes snapshots, returns actions.
 //!
-//! * Keeps one `RiskState` per account (persisted via config), bound to the
-//!   account's login + server. If the terminal switches accounts, the state is
-//!   restarted for the new account instead of mixing two accounts' numbers.
+//! * Keeps one `RiskState` per account (persisted via config), keyed by login +
+//!   server, not by terminal. Switching a terminal between accounts, or removing
+//!   it, never mixes numbers and never loses an account's anchor or latch.
 //! * Logs level transitions (Ok/Warning/Breached).
 //! * `FlattenAndBlock`: on the transition into Breached, emits one `Flatten`
 //!   action, latched until the server day changes or the user re-arms. The latch
 //!   is persisted, so restarting the app cannot flatten the same breach twice.
 //!   Flatten is never repeated while an account stays breached (no trade retries).
+//!   "Breached" is persisted too: a restart is not a new breach.
 //! * Rules belong to the account they were saved for. If another account logs in
 //!   on the same terminal, they still warn and block, but never auto-flatten it.
 //! * `BlockNewOrders` is enforced by the planner (`pre_trade_check`), not here.
@@ -27,6 +28,9 @@ pub struct RiskStateEntry {
     /// Server day on which FlattenAndBlock already fired.
     #[serde(default)]
     pub flattened_day: Option<i64>,
+    /// The account was in breach at the last evaluation.
+    #[serde(default)]
+    pub breached: bool,
 }
 
 impl RiskStateEntry {
@@ -36,6 +40,7 @@ impl RiskStateEntry {
             server: a.server.clone(),
             state: RiskState::start(a, server_time),
             flattened_day: None,
+            breached: false,
         }
     }
 
@@ -58,6 +63,11 @@ impl AccountId {
             server: a.server.clone(),
         }
     }
+
+    /// Key of this account's entry in `AppConfig::risk_state`.
+    pub fn state_key(&self) -> String {
+        format!("{}@{}", self.login, self.server)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +87,8 @@ pub enum RiskAction {
 pub struct RiskTracker {
     pub reports: BTreeMap<AccountKey, RiskReport>,
     levels: BTreeMap<AccountKey, RiskLevel>,
+    /// Account last seen on each terminal.
+    current: BTreeMap<AccountKey, AccountId>,
 }
 
 impl RiskTracker {
@@ -112,6 +124,16 @@ impl RiskTracker {
             });
         };
 
+        let id = AccountId::of(a);
+        let previous = self.current.insert(key.clone(), id.clone());
+        if previous.is_some_and(|p| p != id) {
+            self.forget(key);
+            log(
+                &mut out,
+                "terminal switched accounts; now tracking the new account".into(),
+                true,
+            );
+        }
         match entry {
             Some(e) if e.login == a.login && e.server == a.server => {
                 let before = e.state;
@@ -120,18 +142,7 @@ impl RiskTracker {
                     out.push(RiskAction::StateChanged);
                 }
             }
-            Some(_) => {
-                *entry = Some(RiskStateEntry::start(a, snap.server_time));
-                self.forget(key);
-                log(
-                    &mut out,
-                    "terminal switched accounts; risk tracking restarted for the new account"
-                        .into(),
-                    true,
-                );
-                out.push(RiskAction::StateChanged);
-            }
-            None => {
+            _ => {
                 *entry = Some(RiskStateEntry::start(a, snap.server_time));
                 out.push(RiskAction::StateChanged);
             }
@@ -148,6 +159,7 @@ impl RiskTracker {
         let Some(rules) = rules else {
             self.reports.remove(key);
             self.levels.remove(key);
+            entry.breached = false;
             return out;
         };
         let report = evaluate(rules, &state, a);
@@ -165,8 +177,13 @@ impl RiskTracker {
                 }
             }
         }
-        if report.level == RiskLevel::Breached
-            && prev != RiskLevel::Breached
+        let was_breached = entry.breached;
+        entry.breached = report.level == RiskLevel::Breached;
+        if entry.breached != was_breached {
+            out.push(RiskAction::StateChanged);
+        }
+        if entry.breached
+            && !was_breached
             && rules.on_breach == BreachAction::FlattenAndBlock
             && !entry.is_latched()
         {
@@ -311,6 +328,23 @@ mod tests {
         let mut t = RiskTracker::default();
         let acts = t.on_snapshot(&k, &snap(1, 94_000.0, 2), Some(&r), &mut e, true);
         assert_eq!(flattens(&acts), 0);
+    }
+
+    #[test]
+    fn rearm_during_a_breach_waits_for_recovery_even_after_restart() {
+        let k = "k".to_string();
+        let r = rules(BreachAction::FlattenAndBlock);
+        let mut e = None;
+        let mut t = RiskTracker::default();
+        t.on_snapshot(&k, &snap(1, 100_000.0, 0), Some(&r), &mut e, true);
+        t.on_snapshot(&k, &snap(1, 94_000.0, 1), Some(&r), &mut e, true);
+        e.as_mut().unwrap().flattened_day = None;
+        let mut t = RiskTracker::default();
+        let acts = t.on_snapshot(&k, &snap(1, 94_000.0, 2), Some(&r), &mut e, true);
+        assert_eq!(flattens(&acts), 0);
+        t.on_snapshot(&k, &snap(1, 99_000.0, 3), Some(&r), &mut e, true);
+        let acts = t.on_snapshot(&k, &snap(1, 94_000.0, 4), Some(&r), &mut e, true);
+        assert_eq!(flattens(&acts), 1);
     }
 
     #[test]

@@ -63,7 +63,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                 } else {
                     format!("Send {ops} operation(s) to {accounts} account(s)")
                 };
-                let can = !loading && ops > 0 && app.inflight.is_none();
+                let can = !loading && ops > 0 && !app.busy();
                 if ui
                     .add_enabled(can, egui::Button::new(RichText::new(label).strong()))
                     .clicked()

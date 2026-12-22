@@ -102,7 +102,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                     ui.end_row();
                 });
             ui.separator();
-            let busy = app.inflight.is_some();
+            let busy = app.busy();
             let enabled = !targets.is_empty() && !busy && app.confirm.is_none();
             if ui
                 .add_enabled(

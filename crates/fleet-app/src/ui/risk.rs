@@ -5,7 +5,7 @@ use fleet_core::model::AccountKey;
 use fleet_core::risk::{BreachAction, Limit, RiskRules, RiskState};
 
 use crate::app::FleetApp;
-use crate::risk_loop::{AccountId, RiskStateEntry};
+use crate::risk_loop::RiskStateEntry;
 use crate::ui::fmt::{level_color, money, AMBER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -130,7 +130,8 @@ impl RiskForm {
             require_sl: r.require_stop_loss,
             warn_ratio: r.warn_ratio.to_string(),
             action: r.on_breach,
-            flatten_ack: r.on_breach == BreachAction::FlattenAndBlock,
+            // Asked again for every save: it covers the accounts being saved now.
+            flatten_ack: false,
         }
     }
 }
@@ -220,7 +221,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
             ui.end_row();
         });
         if f.action == BreachAction::FlattenAndBlock {
-            ui.checkbox(&mut f.flatten_ack, RichText::new("I understand mt5-fleet will close all positions on this account automatically when the limit is hit.").color(AMBER));
+            ui.checkbox(&mut f.flatten_ack, RichText::new("I understand mt5-fleet will close all positions automatically, without asking, on every account I save this to.").color(AMBER));
         }
         ui.horizontal(|ui| {
             if ui.button("Save for this account").clicked() {
@@ -241,11 +242,19 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
             ui.colored_label(crate::ui::fmt::RED, e);
         }
         ui.separator();
-        if let Some(e) = app.cfg.risk_state.get(&key).cloned() {
-            if app.cfg.risk.contains_key(&key)
-                && app.cfg.risk_owner.get(&key).is_some_and(|o| o.login != e.login || o.server != e.server)
-            {
-                ui.colored_label(AMBER, "These rules were saved for another account. Auto-flatten is off until you save them again.");
+        let id = app.account_id(&key);
+        let entry = id.as_ref().and_then(|i| app.cfg.risk_state.get(&i.state_key())).cloned();
+        if let (Some(id), Some(e)) = (id, entry) {
+            if app.cfg.risk.get(&key).is_some_and(|r| r.on_breach == BreachAction::FlattenAndBlock) {
+                if app.cfg.risk_owner.get(&key) != Some(&id) {
+                    ui.colored_label(AMBER, "Auto-flatten is OFF: these rules were not saved for the account logged in now. Review and save them again.");
+                } else if e.is_latched() {
+                    ui.colored_label(AMBER, "Auto-flatten already ran today and will not run again until the next server day.");
+                } else if e.breached {
+                    ui.colored_label(AMBER, "Already in breach: auto-flatten waits until the account recovers. Use Bulk > Flatten to close now.");
+                } else {
+                    ui.colored_label(crate::ui::fmt::GREEN, "Auto-flatten is armed.");
+                }
             }
             let latched = e.is_latched();
             ui.label(format!("Day anchor {}   Peak equity {}", money(e.state.day_anchor), money(e.state.peak_equity)));
@@ -265,7 +274,7 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                     }
                 }
                 if latched && ui.button("Re-arm auto-flatten").on_hover_text("fires again only after the account has recovered and breaches again").clicked() {
-                    if let Some(e) = app.cfg.risk_state.get_mut(&key) {
+                    if let Some(e) = app.cfg.risk_state.get_mut(&id.state_key()) {
                         e.flattened_day = None;
                     }
                     app.touch_config();
@@ -311,18 +320,25 @@ fn load_form(app: &mut FleetApp) {
 fn save(app: &mut FleetApp, keys: &[AccountKey]) {
     match app.risk_ui.form.to_rules() {
         Ok(r) => {
+            let now = std::time::Instant::now();
+            // Automatic closing may only be armed for an account we can see right now.
+            if r.on_breach == BreachAction::FlattenAndBlock {
+                let offline: Vec<String> = keys
+                    .iter()
+                    .filter(|k| !app.state.accounts.get(*k).is_some_and(|a| a.is_live(now)))
+                    .map(|k| app.state.label(k))
+                    .collect();
+                if !offline.is_empty() {
+                    app.risk_ui.error = Some(format!(
+                        "automatic flatten needs a connected account; not connected: {}",
+                        offline.join(", ")
+                    ));
+                    return;
+                }
+            }
             for k in keys {
                 app.cfg.risk.insert(k.clone(), r.clone());
-                // Bind the rules to the account logged in now; if none was seen yet,
-                // they bind to the first one that connects.
-                let owner = app
-                    .state
-                    .accounts
-                    .get(k)
-                    .and_then(|a| a.snapshot.as_ref())
-                    .filter(|s| s.account.login != 0)
-                    .map(|s| AccountId::of(&s.account));
-                match owner {
+                match app.account_id(k) {
                     Some(id) => app.cfg.risk_owner.insert(k.clone(), id),
                     None => app.cfg.risk_owner.remove(k),
                 };
@@ -331,7 +347,9 @@ fn save(app: &mut FleetApp, keys: &[AccountKey]) {
                     format!("risk rules saved (on breach: {:?})", r.on_breach),
                     false,
                 );
+                app.refresh_risk(k);
             }
+            app.risk_ui.form.flatten_ack = false;
             app.risk_ui.error = None;
             app.touch_config();
         }
@@ -340,6 +358,9 @@ fn save(app: &mut FleetApp, keys: &[AccountKey]) {
 }
 
 fn reset_anchor(app: &mut FleetApp, key: &AccountKey, e: RiskStateEntry) {
+    let Some(state_key) = app.account_id(key).map(|i| i.state_key()) else {
+        return;
+    };
     if let Some(s) = app
         .state
         .accounts
@@ -349,10 +370,11 @@ fn reset_anchor(app: &mut FleetApp, key: &AccountKey, e: RiskStateEntry) {
         let state = RiskState::start(&s.account, s.server_time);
         app.cfg
             .risk_state
-            .insert(key.clone(), RiskStateEntry { state, ..e });
+            .insert(state_key, RiskStateEntry { state, ..e });
         app.touch_config();
         app.state
             .push_log(Some(key), "risk anchor reset to current equity", false);
+        app.refresh_risk(key);
     }
 }
 

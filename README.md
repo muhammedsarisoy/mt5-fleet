@@ -48,8 +48,8 @@ To look around without MT5, run `mt5-fleet.exe --mock` (simulated accounts, noth
 - Automatic flatten is attempted **once** per breach. If it fails (for example, market closed), it is not retried:
   check the Results window and close the positions yourself.
 - "State unknown" means an order may or may not have reached the terminal. Check the terminal before sending again.
-- Risk tracking is per terminal. Switching a terminal to another account restarts the daily anchor and peak equity,
-  also when you switch back. Automatic flatten stays off until the rules are saved for the new account.
+- Automatic flatten only works on the account its rules were saved for. After logging a terminal into another
+  account, review and save the rules again.
 - The daily anchor is the higher of balance and equity at the first snapshot of the server day. If mt5-fleet starts
   later in the day, it cannot see losses from before that. Firms also define the daily limit differently.
 

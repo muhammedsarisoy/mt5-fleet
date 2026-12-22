@@ -5,18 +5,17 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, RichText};
 use fleet_core::backend::ExecOp;
-use fleet_core::model::AccountKey;
 use fleet_core::protocol::Op;
 
 use crate::actions::ConfirmSource;
 use crate::app::FleetApp;
 use crate::ui::fmt::{money, pnl_color, signed_money};
 
-/// SL/TP text being edited. Keyed by account too: tickets from different servers
-/// can collide.
+/// SL/TP text being edited, keyed by login, server and ticket: tickets of different
+/// accounts can collide.
 #[derive(Default)]
 pub struct Edits {
-    pub sltp: HashMap<(AccountKey, u64), StopEdit>,
+    pub sltp: HashMap<(u64, String, u64), StopEdit>,
 }
 
 #[derive(Default)]
@@ -110,7 +109,11 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                             ui.label(p.volume.to_string());
                             ui.label(p.price_open.to_string());
                             ui.label(p.price_current.to_string());
-                            let e = app.edits.sltp.entry((key.clone(), p.ticket)).or_default();
+                            let e = app
+                                .edits
+                                .sltp
+                                .entry((login, server.clone(), p.ticket))
+                                .or_default();
                             e.sl.sync(p.sl);
                             e.tp.sync(p.tp);
                             ui.add(
