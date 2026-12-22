@@ -11,7 +11,7 @@ use fleet_core::protocol::WorkerError;
 /// A snapshot older than this marks the account stale.
 pub const STALE_AFTER: Duration = Duration::from_secs(3);
 pub const LOG_CAPACITY: usize = 500;
-pub const RESULT_CAPACITY: usize = 200;
+pub const RESULT_CAPACITY: usize = 2_000;
 
 #[derive(Debug, Clone)]
 pub struct AccountView {

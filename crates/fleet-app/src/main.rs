@@ -3,8 +3,12 @@
 //! `mt5-fleet --mock` runs with simulated accounts (nothing saved, no MT5 needed).
 //! Without `--mock` it manages the real terminals listed in the config.
 
+mod actions;
 mod app;
 mod config;
+mod orders;
+mod retcodes;
+mod risk_loop;
 mod state;
 mod ui;
 

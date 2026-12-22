@@ -9,7 +9,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use fleet_core::model::{AccountKey, TerminalRef};
-use fleet_core::risk::{RiskRules, RiskState};
+use fleet_core::risk::RiskRules;
+
+use crate::risk_loop::{AccountId, RiskStateEntry};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -20,7 +22,10 @@ pub struct AppConfig {
     pub version: u32,
     pub terminals: Vec<TerminalRef>,
     pub risk: BTreeMap<AccountKey, RiskRules>,
-    pub risk_state: BTreeMap<AccountKey, RiskState>,
+    /// Which account each terminal's rules were saved for.
+    pub risk_owner: BTreeMap<AccountKey, AccountId>,
+    /// Per-account risk state, bound to the account it was measured on.
+    pub risk_state: BTreeMap<AccountKey, RiskStateEntry>,
     /// Magic number put on orders sent by mt5-fleet.
     pub magic: u64,
     /// Max slippage for market orders, in points.
@@ -34,6 +39,7 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             terminals: Vec::new(),
             risk: BTreeMap::new(),
+            risk_owner: BTreeMap::new(),
             risk_state: BTreeMap::new(),
             magic: 0,
             deviation_points: 20,
