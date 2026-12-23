@@ -774,7 +774,7 @@ mod tests {
             open_now(&mut app, &key, &[8], &[]);
         }
         assert!(app.flattens[0].alert(Instant::now()).is_none(), "grace");
-        assert!(alert(&app).contains("#8: accepted by MT5 but still open"));
+        assert!(alert(&app).contains("#8: accepted by MT5, but not confirmed closed yet"));
     }
 
     #[test]

@@ -94,7 +94,9 @@ impl Item {
         match &self.status {
             Status::Sent => None,
             Status::Accepted(at) if now.saturating_duration_since(*at) < CLOSE_GRACE => None,
-            Status::Accepted(_) => Some(format!("{what}: accepted by MT5 but still open")),
+            Status::Accepted(_) => Some(format!(
+                "{what}: accepted by MT5, but not confirmed closed yet"
+            )),
             Status::MaybeFilled => Some(format!(
                 "order #{}: not cancelled and may have filled, check the {} position",
                 self.ticket, self.symbol

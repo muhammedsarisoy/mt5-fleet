@@ -296,6 +296,16 @@ fn algo_off_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
         return Err("a failed flatten must not be sent again".into());
     }
     println!("nothing was sent again after Algo Trading came back");
+    // Only a refusal by the terminal itself is known to have sent nothing.
+    let refused = app
+        .state
+        .results
+        .iter()
+        .filter(|r| r.key == *off && r.batch_id >= first)
+        .all(|r| matches!(&r.result, Ok(t) if t.retcode == 10027));
+    if !refused {
+        return Err("expected 10027; the close may have been sent".into());
+    }
     // What the user does now: close it with the bulk action.
     confirm_and_send(
         app,
@@ -321,6 +331,9 @@ fn live_demo_flatten_alert_when_algo_is_off() {
 }
 
 fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
+    // The tests share the accounts, so they never run at the same time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let list = std::env::var("MT5_FLEET_LIVE_DEMO").expect("set MT5_FLEET_LIVE_DEMO");
     let terminals: Vec<TerminalRef> = list
         .split(';')
@@ -350,10 +363,19 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
     println!("{} terminal(s) live", keys.len());
     for k in &keys {
         let a = &snap(&app, k).unwrap().account;
-        assert_eq!(a.server, SERVER, "demo server only");
+        // Not assert_eq: it would print the real server name.
+        assert!(a.server == SERVER, "demo server only");
         assert!(a.trade_allowed && a.trade_expert, "Algo Trading is off");
     }
     assert!(counts(&app, &keys, 0, 0), "accounts must start empty");
+    // Snapshots leave out stop-limit orders; the worker only logs them.
+    assert!(
+        !app.state
+            .log
+            .iter()
+            .any(|l| l.message.contains("unsupported type")),
+        "accounts must start empty: there is a stop-limit order"
+    );
     assert!(
         app.state.duplicates(&keys, Instant::now()).is_empty(),
         "each terminal needs its own account"
@@ -406,7 +428,8 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
         }
     }
     let _ = wait(&mut app, 3, "", |a| counts(a, &keys, 0, 0));
-    println!("flat at the end: {}", counts(&app, &keys, 0, 0));
+    let flat = demo_only(&app, &keys).is_ok() && counts(&app, &keys, 0, 0);
+    println!("flat at the end: {flat}");
     result.unwrap();
-    assert!(counts(&app, &keys, 0, 0));
+    assert!(flat, "not flat, or a terminal is on another account now");
 }
