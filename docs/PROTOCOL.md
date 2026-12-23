@@ -1,4 +1,4 @@
-# Worker protocol v3 (normative)
+# Worker protocol v4 (normative)
 
 One Python process ("worker") per MT5 terminal. The bridge talks to it over
 **stdin/stdout, one JSON object per line** (UTF-8, `\n`-terminated, flushed
@@ -45,6 +45,7 @@ python -u worker/mt5_worker.py --path "<abs path to terminal64.exe>" [--portable
 | `list_symbols` | none | `["EURUSD", ...]`: Market Watch (`symbols_get()` filtered by `visible`) |
 | `symbol_spec` | `symbol` | `SymbolSpec`. Calls `symbol_select(symbol, True)` first. |
 | `tick` | `symbol` | `Tick` |
+| `rates` | `symbol, timeframe, start, count` | `Rates`: `count` bars ending `start` bars before the current one, oldest first |
 | `market_order` | `symbol, side, volume, sl, tp, deviation_points, magic, comment` | `TradeResult` |
 | `pending_order` | `symbol, kind, volume, price, sl, tp, magic, comment` | `TradeResult` |
 | `modify_position` | `ticket, sl, tp` | `TradeResult` |
@@ -54,6 +55,7 @@ python -u worker/mt5_worker.py --path "<abs path to terminal64.exe>" [--portable
 | `shutdown` | none | `null`, then `mt5.shutdown()` and exit 0 |
 
 Enums on the wire: `side` = `"buy" | "sell"`; `kind` = `"buy_limit" | "sell_limit" | "buy_stop" | "sell_stop"`.
+`timeframe` = `"m1" | "m5" | "m15" | "m30" | "h1" | "h4" | "d1"`; `count` = 1..2000.
 `sl`/`tp` = number or `null`. `null` means "none" and maps to `0.0` in MT5 requests.
 
 ## Messages: worker -> bridge
@@ -78,6 +80,8 @@ Every message has `"type"`.
   Skip other types (stop-limit) and send one `log` warning per ticket.
 * `SymbolSpec`: `digits, point, volume_min, volume_max, volume_step, trade_tick_value -> tick_value, trade_tick_size -> tick_size, trade_contract_size -> contract_size`.
 * `Tick`: `bid, ask, time_msc`.
+* `Rates`: `symbol, timeframe, start` as requested, `bars` from `copy_rates_from_pos` as
+  `[time, open, high, low, close, tick_volume]`. Fewer bars than asked means the history ends there.
 * A read that returns `None` (`positions_get`, `orders_get`, `symbols_get`, `account_info`, and the per-ticket
   lookups) is an **error** (`internal` + `last_error()`), never an empty list or `unknown_ticket`. The snapshot
   timer skips that tick and logs it, so an API hiccup can never look like "no open positions".
@@ -86,7 +90,7 @@ Every message has `"type"`.
   is discarded (`internal`) if login or server changed in between.
 * Close fallback: before a 10030 fallback send, the position is re-read and must have the same side, symbol and
   volume. Otherwise nothing more is sent (`internal`).
-* Version history: v2 added `expected_login`; v3 added `expected_server`. A v2 worker must be refused.
+* Version history: v2 added `expected_login`; v3 added `expected_server`; v4 added `rates`. A v2 worker must be refused.
 * `AccountSnapshot.server_time`: `symbol_info_tick(s).time` for the first visible Market Watch symbol (cache the
   name). If that is unavailable, use the newest position time, else `int(time.time())`.
 * `TradeResult`: `retcode, order, deal, volume, price, comment` from the `order_send` result.

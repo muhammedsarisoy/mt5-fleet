@@ -53,13 +53,16 @@ impl Default for AppConfig {
 pub struct UiPrefs {
     pub dark: bool,
     pub show_log: bool,
+    /// Hide the MT5 windows of connected terminals.
+    pub hide_mt5: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             dark: true,
-            show_log: true,
+            show_log: false,
+            hide_mt5: true,
         }
     }
 }

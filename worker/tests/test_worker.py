@@ -98,6 +98,21 @@ class ReadOpsTests(WorkerTestCase):
         self.assertEqual(r["account"]["login"], 5000001)
         self.assertTrue(r["account"]["trade_expert"])
 
+    def test_rates(self) -> None:
+        r = self.ok("rates", symbol="EURUSD", timeframe="h4", start=1, count=2)
+        self.assertEqual(fake.STATE.rates_args, ("EURUSD", fake.TIMEFRAME_H4, 1, 2))
+        self.assertEqual([b[5] for b in r["bars"]], [7, 8])
+        self.assertEqual(r["bars"][0], [1700000420, 1.1, 1.2, 1.0, 1.15, 7])
+        self.assertEqual((r["timeframe"], r["start"]), ("h4", 1))
+
+    def test_rates_errors(self) -> None:
+        ok = {"symbol": "EURUSD", "timeframe": "m1", "start": 0, "count": 5}
+        for bad in ({"timeframe": "m2"}, {"count": 0}, {"count": 2001}, {"start": -1}):
+            self.assertEqual(self.err("rates", **{**ok, **bad}), "bad_request")
+        self.assertEqual(self.err("rates", **{**ok, "symbol": "NOPE"}), "unknown_symbol")
+        fake.STATE.rates = None
+        self.assertEqual(self.err("rates", **ok), "internal")
+
     def test_snapshot_mapping(self) -> None:
         s = self.ok("snapshot")
         p1, p2 = s["positions"]

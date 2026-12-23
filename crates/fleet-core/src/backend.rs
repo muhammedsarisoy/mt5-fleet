@@ -8,7 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AccountKey, AccountSnapshot, SymbolSpec, TerminalRef, Tick, TradeResult};
+use crate::model::{
+    AccountKey, AccountSnapshot, Rates, SymbolSpec, TerminalRef, Tick, Timeframe, TradeResult,
+};
 use crate::protocol::{Op, WorkerError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,15 @@ pub enum FleetCommand {
         key: AccountKey,
         symbol: String,
     },
+    /// Fetch price bars (answer: `Rates` or `RatesFailed`; none if the terminal is offline
+    /// or its account changes meanwhile).
+    LoadRates {
+        key: AccountKey,
+        symbol: String,
+        timeframe: Timeframe,
+        start: u32,
+        count: u32,
+    },
     /// Run already-confirmed ops. Ops for one account run sequentially in the
     /// given order; different accounts run in parallel. Each op yields exactly one
     /// `FleetEvent::OpResult` with the same `batch_id` and its index in `ops`.
@@ -88,6 +99,14 @@ pub enum FleetEvent {
     Tick {
         key: AccountKey,
         tick: Tick,
+    },
+    Rates {
+        key: AccountKey,
+        rates: Rates,
+    },
+    RatesFailed {
+        key: AccountKey,
+        message: String,
     },
     OpResult {
         batch_id: u64,

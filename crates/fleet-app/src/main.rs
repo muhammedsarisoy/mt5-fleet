@@ -8,6 +8,7 @@
 
 mod actions;
 mod app;
+mod chart;
 mod config;
 mod flatten_watch;
 mod orders;

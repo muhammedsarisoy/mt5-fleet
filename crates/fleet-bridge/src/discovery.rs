@@ -8,8 +8,22 @@ use std::path::{Path, PathBuf};
 
 use fleet_core::TerminalRef;
 
-/// Find standard installations without launching MT5 or inspecting account data.
+/// Find installations without launching MT5 or inspecting account data: standard ones, and
+/// the portable copies `docs/MULTI-TERMINAL.md` puts under `C:\MT5`.
 pub fn discover_terminals() -> Vec<TerminalRef> {
+    let mut found = discover_standard();
+    for t in discover_in(None, &[Path::new(r"C:\MT5")]) {
+        if !found.iter().any(|f| f.key == t.key) {
+            found.push(TerminalRef {
+                portable: true,
+                ..t
+            });
+        }
+    }
+    found
+}
+
+fn discover_standard() -> Vec<TerminalRef> {
     let data = env::var_os("APPDATA")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

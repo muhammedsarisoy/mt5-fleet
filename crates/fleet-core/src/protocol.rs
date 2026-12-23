@@ -7,11 +7,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AccountInfo, AccountSnapshot, PendingKind, Side, SymbolSpec, Tick, TradeResult,
+    AccountInfo, AccountSnapshot, PendingKind, Rates, Side, SymbolSpec, Tick, Timeframe,
+    TradeResult,
 };
 
-/// v3: trading ops carry expected_login + expected_server (v2 workers ignored the server).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// v4: added `rates`. v3: trading ops carry expected_login + expected_server.
+pub const PROTOCOL_VERSION: u32 = 4;
+
+/// Most bars one `rates` request may ask for.
+pub const MAX_RATES: u32 = 2_000;
 
 /// Bridge -> worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +45,13 @@ pub enum Op {
     SymbolSpec { symbol: String },
     /// Result: [`Tick`].
     Tick { symbol: String },
+    /// `count` bars ending `start` bars before the current one. Result: [`Rates`].
+    Rates {
+        symbol: String,
+        timeframe: Timeframe,
+        start: u32,
+        count: u32,
+    },
     /// Result: [`TradeResult`].
     MarketOrder {
         symbol: String,
@@ -113,6 +124,14 @@ impl Op {
         }
         match self {
             Op::SymbolSpec { symbol } | Op::Tick { symbol } => sym(symbol),
+            Op::Rates { symbol, count, .. } => {
+                sym(symbol)?;
+                if (1..=MAX_RATES).contains(count) {
+                    Ok(())
+                } else {
+                    Err(format!("count must be 1..={MAX_RATES}, got {count}"))
+                }
+            }
             Op::MarketOrder {
                 symbol,
                 volume,
@@ -256,6 +275,9 @@ pub mod results {
     pub fn tick(v: serde_json::Value) -> serde_json::Result<Tick> {
         serde_json::from_value(v)
     }
+    pub fn rates(v: serde_json::Value) -> serde_json::Result<Rates> {
+        serde_json::from_value(v)
+    }
     pub fn trade(v: serde_json::Value) -> serde_json::Result<TradeResult> {
         serde_json::from_value(v)
     }
@@ -290,6 +312,34 @@ mod tests {
         assert!(v["tp"].is_null());
         let back: Request = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn rates_wire_format() {
+        let op = Op::Rates {
+            symbol: "EURUSD".into(),
+            timeframe: Timeframe::M15,
+            start: 0,
+            count: 3,
+        };
+        assert!(op.validate().is_ok() && !op.is_trading());
+        let v = serde_json::to_value(&op).unwrap();
+        assert_eq!(
+            (&v["op"], &v["timeframe"]),
+            (&"rates".into(), &"m15".into())
+        );
+        let line =
+            r#"{"symbol":"EURUSD","timeframe":"h1","start":0,"bars":[[3600,1.1,1.3,1.0,1.2,42]]}"#;
+        let r = results::rates(serde_json::from_str(line).unwrap()).unwrap();
+        assert_eq!((r.bars[0].high, r.bars[0].volume), (1.3, 42));
+        assert_eq!(serde_json::to_string(&r).unwrap(), line);
+        let too_many = Op::Rates {
+            symbol: "EURUSD".into(),
+            timeframe: Timeframe::M1,
+            start: 0,
+            count: MAX_RATES + 1,
+        };
+        assert!(too_many.validate().is_err());
     }
 
     #[test]

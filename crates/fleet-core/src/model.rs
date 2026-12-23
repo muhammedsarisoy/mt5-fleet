@@ -164,6 +164,87 @@ impl Tick {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Timeframe {
+    M1,
+    M5,
+    M15,
+    M30,
+    H1,
+    H4,
+    D1,
+}
+
+impl Timeframe {
+    pub const ALL: [Timeframe; 7] = [
+        Timeframe::M1,
+        Timeframe::M5,
+        Timeframe::M15,
+        Timeframe::M30,
+        Timeframe::H1,
+        Timeframe::H4,
+        Timeframe::D1,
+    ];
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Timeframe::M1 => 60,
+            Timeframe::M5 => 300,
+            Timeframe::M15 => 900,
+            Timeframe::M30 => 1_800,
+            Timeframe::H1 => 3_600,
+            Timeframe::H4 => 14_400,
+            Timeframe::D1 => 86_400,
+        }
+    }
+}
+
+/// One price bar: `[time, open, high, low, close, tick_volume]` on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(
+    from = "(i64, f64, f64, f64, f64, u64)",
+    into = "(i64, f64, f64, f64, f64, u64)"
+)]
+pub struct Bar {
+    /// Open time, unix seconds (server time as reported by MT5).
+    pub time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: u64,
+}
+
+impl From<(i64, f64, f64, f64, f64, u64)> for Bar {
+    fn from((time, open, high, low, close, volume): (i64, f64, f64, f64, f64, u64)) -> Self {
+        Self {
+            time,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+}
+
+impl From<Bar> for (i64, f64, f64, f64, f64, u64) {
+    fn from(b: Bar) -> Self {
+        (b.time, b.open, b.high, b.low, b.close, b.volume)
+    }
+}
+
+/// Part of a symbol's price history, oldest bar first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rates {
+    pub symbol: String,
+    pub timeframe: Timeframe,
+    /// Bars back from the current one at which this part ends (0 = includes the current bar).
+    pub start: u32,
+    pub bars: Vec<Bar>,
+}
+
 /// Everything the UI needs to draw one account row and its detail view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AccountSnapshot {

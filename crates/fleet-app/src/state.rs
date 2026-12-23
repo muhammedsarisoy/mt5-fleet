@@ -234,6 +234,8 @@ impl FleetState {
                     a.ticks.insert(tick.symbol.clone(), (tick, now));
                 }
             }
+            // Handled by the chart.
+            FleetEvent::Rates { .. } | FleetEvent::RatesFailed { .. } => {}
             FleetEvent::OpResult {
                 batch_id,
                 index,

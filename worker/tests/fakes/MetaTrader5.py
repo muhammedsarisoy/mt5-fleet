@@ -17,6 +17,8 @@ TRADE_ACTION_DEAL, TRADE_ACTION_PENDING, TRADE_ACTION_SLTP = 1, 5, 6
 TRADE_ACTION_MODIFY, TRADE_ACTION_REMOVE = 7, 8
 ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN = 0, 1, 2
 ORDER_TIME_GTC, ORDER_TIME_DAY, ORDER_TIME_SPECIFIED = 0, 1, 2
+TIMEFRAME_M1, TIMEFRAME_M5, TIMEFRAME_M15, TIMEFRAME_M30 = 1, 5, 15, 30
+TIMEFRAME_H1, TIMEFRAME_H4, TIMEFRAME_D1 = 16385, 16388, 16408
 
 AccountInfo = namedtuple(
     "AccountInfo",
@@ -60,6 +62,11 @@ class _State:
             "HIDDEN": SymbolInfo("HIDDEN", False, 2, 0.01, 0.01, 10.0, 0.01, 1.0, 0.01, 1.0, 0),
         }
         self.ticks = {"EURUSD": Tick(1700001000, 1.1000, 1.1002, 1700001000123)}
+        self.rates: list[dict[str, Any]] | None = [
+            {"time": 1700000000 + 60 * i, "open": 1.1, "high": 1.2, "low": 1.0, "close": 1.15, "tick_volume": i}
+            for i in range(10)
+        ]
+        self.rates_args: tuple[Any, ...] = ()
         self.positions_none = False
         self.orders_none = False
         self.on_send: Any = None  # callable(state) run after each order_send
@@ -131,6 +138,15 @@ def symbol_info(symbol: str) -> SymbolInfo | None:
 
 def symbol_info_tick(symbol: str) -> Tick | None:
     return STATE.ticks.get(symbol)
+
+
+def copy_rates_from_pos(symbol: str, timeframe: int, start: int, count: int) -> list[dict[str, Any]] | None:
+    STATE.rates_args = (symbol, timeframe, start, count)
+    if STATE.rates is None:
+        STATE.last_error = (-4, "No history")
+        return None
+    end = len(STATE.rates) - start
+    return STATE.rates[max(end - count, 0) : max(end, 0)]
 
 
 def order_send(request: dict[str, Any]) -> OrderSendResult | None:

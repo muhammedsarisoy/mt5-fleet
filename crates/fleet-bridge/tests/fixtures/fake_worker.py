@@ -69,7 +69,7 @@ for line in sys.stdin:
         if mode == "slowhello":
             continue
         emit({"type": "response", "id": rid, "result": {
-            "protocol_version": {"badversion": 99, "v2": 2}.get(mode, 3),
+            "protocol_version": {"badversion": 99, "v2": 2}.get(mode, 4),
             "worker_version": "fake", "mt5_version": "500.1", "terminal_path": args.path, "account": ACCOUNT}})
     elif mode == "deafreads" and op in ("list_symbols", "symbol_spec", "tick"):
         continue
@@ -90,6 +90,13 @@ for line in sys.stdin:
             "volume_step": 0.01, "tick_value": 999.0 if old else 1.0, "tick_size": 1e-5, "contract_size": 100000.0}})
     elif op == "tick":
         emit({"type": "response", "id": rid, "result": {"symbol": req["symbol"], "bid": 1.1, "ask": 1.1002, "time_msc": 1}})
+    elif op == "rates":
+        if req["symbol"] == "NOPE":
+            emit({"type": "response", "id": rid, "error": {"code": "unknown_symbol", "message": "NOPE"}})
+        else:
+            emit({"type": "response", "id": rid, "result": {
+                "symbol": req["symbol"], "timeframe": req["timeframe"], "start": req["start"],
+                "bars": [[60 * i, 1.1, 1.2, 1.0, 1.15, i] for i in range(req["count"])]}})
     else:  # trade ops
         if not isinstance(req.get("expected_login"), int) or not req.get("expected_server"):
             emit({"type": "response", "id": rid, "error": {"code": "bad_request", "message": "missing expected account"}})

@@ -21,8 +21,10 @@ import threading
 import time
 from typing import Any, Callable, TextIO
 
-PROTOCOL_VERSION = 3
-WORKER_VERSION = "0.1.0"
+PROTOCOL_VERSION = 4
+WORKER_VERSION = "0.2.0"
+MAX_RATES = 2000
+TIMEFRAMES = {"m1", "m5", "m15", "m30", "h1", "h4", "d1"}
 RETCODE_INVALID_FILL = 10030
 COMMENT_MAX = 31
 TRADING_OPS = frozenset(
@@ -112,6 +114,7 @@ class Worker:
             "list_symbols": self.op_list_symbols,
             "symbol_spec": self.op_symbol_spec,
             "tick": self.op_tick,
+            "rates": self.op_rates,
             "market_order": self.op_market_order,
             "pending_order": self.op_pending_order,
             "modify_position": self.op_modify_position,
@@ -498,6 +501,26 @@ class Worker:
             self._symbol_info_locked(symbol)
             t = self._tick_locked(symbol)
         return {"symbol": symbol, "bid": float(t.bid), "ask": float(t.ask), "time_msc": int(t.time_msc)}
+
+    def op_rates(self, p: dict[str, Any]) -> dict[str, Any]:
+        symbol = _req(p, "symbol", str)
+        timeframe = _req(p, "timeframe", str)
+        start = _req(p, "start", int)
+        count = _req(p, "count", int)
+        if timeframe not in TIMEFRAMES:
+            raise ProtocolError("bad_request", f"unknown timeframe '{timeframe}'")
+        if not 1 <= count <= MAX_RATES:
+            raise ProtocolError("bad_request", f"count must be 1..{MAX_RATES}")
+        with self.mt5_lock:
+            self._symbol_info_locked(symbol)
+            rows = self.mt5.copy_rates_from_pos(symbol, getattr(self.mt5, f"TIMEFRAME_{timeframe.upper()}"), start, count)
+            if rows is None:
+                raise ProtocolError("internal", f"no price history for {symbol}: {self._last_error()}")
+        bars = [
+            [int(r["time"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), int(r["tick_volume"])]
+            for r in rows
+        ]
+        return {"symbol": symbol, "timeframe": timeframe, "start": start, "bars": bars}
 
     def op_market_order(self, p: dict[str, Any]) -> dict[str, Any]:
         m = self.mt5

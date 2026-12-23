@@ -1,5 +1,6 @@
 //! Top-level egui app: owns the backend, state and config; routes to screens.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use fleet_core::backend::{ConnState, FleetBackend, FleetCommand, FleetEvent};
 use fleet_core::model::{AccountKey, TerminalRef};
 
 use crate::actions::Confirm;
+use crate::chart::Chart;
 use crate::config::{self, AppConfig};
 use crate::flatten_watch::FlattenWatch;
 use crate::orders::TicketForm;
@@ -27,6 +29,7 @@ pub struct Batch {
 const FINISHED_BATCHES: usize = 5;
 /// Delay before a failed config save is tried again.
 const SAVE_RETRY: Duration = Duration::from_secs(30);
+const HIDE_CHECK: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -46,6 +49,12 @@ pub struct FleetApp {
     pub banner: Option<String>,
     pub show_terminals: bool,
     pub terminals_form: ui::terminals::AddForm,
+    pub chart: Chart,
+    /// Terminals whose MT5 window the user asked to see.
+    pub mt5_shown: BTreeSet<AccountKey>,
+    /// Terminals whose window we hid; shown again when the app closes.
+    mt5_hidden: BTreeSet<AccountKey>,
+    hide_checked: Option<Instant>,
     pub risk: RiskTracker,
     /// Automatic flattens, until everything they had to close is gone.
     pub flattens: Vec<FlattenWatch>,
@@ -83,6 +92,10 @@ impl FleetApp {
             banner,
             show_terminals: false,
             terminals_form: Default::default(),
+            chart: Chart::default(),
+            mt5_shown: BTreeSet::new(),
+            mt5_hidden: BTreeSet::new(),
+            hide_checked: None,
             risk: RiskTracker::default(),
             flattens: Vec::new(),
             confirm: None,
@@ -168,6 +181,8 @@ impl FleetApp {
     }
 
     pub fn remove_terminal(&mut self, key: &str) {
+        self.show_mt5(key);
+        self.mt5_shown.remove(key);
         self.cfg.terminals.retain(|t| t.key != key);
         self.risk.forget(&key.to_string());
         self.flattens.retain(|w| w.key != key);
@@ -178,6 +193,48 @@ impl FleetApp {
         self.backend
             .send(FleetCommand::RemoveTerminal(key.to_string()));
         self.touch_config();
+    }
+
+    /// Brings the MT5 window of a terminal back and keeps it visible.
+    pub fn show_mt5(&mut self, key: &str) {
+        if self.mode == Mode::Mock {
+            return;
+        }
+        if let Some(a) = self.state.accounts.get(key) {
+            fleet_bridge::window::set_terminal_visible(&a.terminal.exe_path, true);
+            self.mt5_shown.insert(key.to_string());
+            self.mt5_hidden.remove(key);
+        }
+    }
+
+    /// Hides the windows of connected terminals. A terminal that needs attention (not
+    /// connected yet, login failed) is never hidden. MT5 can show its window late, so this
+    /// repeats.
+    fn hide_mt5_windows(&mut self, now: Instant) {
+        if self.mode == Mode::Mock
+            || !self.cfg.ui.hide_mt5
+            || self.hide_checked.is_some_and(|t| now - t < HIDE_CHECK)
+        {
+            return;
+        }
+        self.hide_checked = Some(now);
+        for (k, a) in &self.state.accounts {
+            if a.is_live(now)
+                && !self.mt5_shown.contains(k)
+                && fleet_bridge::window::set_terminal_visible(&a.terminal.exe_path, false)
+            {
+                self.mt5_hidden.insert(k.clone());
+            }
+        }
+    }
+
+    /// Shows everything we hid: no terminal may stay running without a window.
+    pub fn restore_mt5_windows(&mut self) {
+        for k in std::mem::take(&mut self.mt5_hidden) {
+            if let Some(a) = self.state.accounts.get(&k) {
+                fleet_bridge::window::set_terminal_visible(&a.terminal.exe_path, true);
+            }
+        }
     }
 
     fn drain_events(&mut self) {
@@ -224,7 +281,11 @@ impl FleetApp {
                 b.waiting = b.waiting.saturating_sub(1);
             }
         }
-        self.state.apply(e, now);
+        match e {
+            FleetEvent::Rates { key, rates } => self.chart.on_rates(&key, rates, now),
+            FleetEvent::RatesFailed { key, message } => self.chart.on_failed(&key, message, now),
+            e => self.state.apply(e, now),
+        }
         if let Some(key) = snapshot_key {
             self.run_risk(&key);
             self.follow_flatten(&key);
@@ -374,15 +435,22 @@ impl FleetApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
                     ui.label("No terminals yet.");
-                    if ui.button("Add a terminal…").clicked() {
+                    if ui.button("Find my MT5 terminals…").clicked() {
+                        self.terminals_form.scan();
                         self.show_terminals = true;
                     }
                 });
                 return;
             }
-            ui::bulk::bar(ui, self);
-            ui.separator();
-            ui::dashboard::show(ui, self);
+            egui::TopBottomPanel::bottom("accounts")
+                .resizable(true)
+                .default_height(210.0)
+                .show_inside(ui, |ui| {
+                    ui::bulk::bar(ui, self);
+                    ui.separator();
+                    ui::dashboard::show(ui, self);
+                });
+            ui::chart::show(ui, self);
         });
     }
 }
@@ -414,12 +482,14 @@ impl eframe::App for FleetApp {
             ui::confirm::show(ctx, self);
         }
         self.central(ctx);
+        self.hide_mt5_windows(Instant::now());
         self.save_if_due(false);
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_if_due(true);
+        self.restore_mt5_windows();
         self.backend.send(FleetCommand::Shutdown);
     }
 }
@@ -1050,6 +1120,68 @@ mod tests {
             });
         }
         assert!(app.confirm.is_some() && app.detail.is_some());
+    }
+
+    #[test]
+    fn chart_loads_draws_and_orders_through_the_dialog() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        market_data(&mut app, &key, Instant::now());
+        app.state.accounts.get_mut(&key).unwrap().selected = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FleetApp| -> String {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.central(ctx));
+            let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        frame(&mut app);
+        let asked = rec.0.lock().unwrap().iter().any(
+            |c| matches!(c, FleetCommand::LoadRates { symbol, start: 0, .. } if symbol == "EURUSD"),
+        );
+        assert!(asked, "history is requested");
+        let bars = (0..300).map(|n| fleet_core::model::Bar {
+            time: n * 900,
+            open: 1.09,
+            high: 1.11,
+            low: 1.08,
+            close: 1.1,
+            volume: 5,
+        });
+        let rates = fleet_core::model::Rates {
+            symbol: "EURUSD".into(),
+            timeframe: app.chart.timeframe,
+            start: 0,
+            bars: bars.collect(),
+        };
+        let k = key.clone();
+        app.on_event(FleetEvent::Rates { key: k, rates }, Instant::now());
+        let text = frame(&mut app);
+        assert!(
+            text.contains("O 1.09000") && text.contains("Buy 1"),
+            "{text}"
+        );
+        assert!(text.contains("SELL  1.09990") && text.contains("BUY  1.10000"));
+
+        ui::chart::order(&mut app, Side::Sell);
+        assert!(
+            rec.batches().is_empty(),
+            "nothing is sent without the dialog"
+        );
+        app.send_confirmed();
+        assert!(matches!(
+            &rec.batches()[0][0].op,
+            Op::MarketOrder { side: Side::Sell, volume, .. } if *volume == 0.01
+        ));
     }
 
     #[test]

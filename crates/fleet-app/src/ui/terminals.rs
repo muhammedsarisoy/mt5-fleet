@@ -12,6 +12,15 @@ pub struct AddForm {
     pub label: String,
     pub portable: bool,
     pub error: Option<String>,
+    /// Installed terminals found on this PC, after a scan.
+    pub found: Option<Vec<TerminalRef>>,
+}
+
+impl AddForm {
+    /// Looks for installed terminals. Nothing is started or connected.
+    pub fn scan(&mut self) {
+        self.found = Some(fleet_bridge::discovery::discover_terminals());
+    }
 }
 
 /// Validates the add form; returns the terminal to add or a user-facing error.
@@ -40,6 +49,8 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
     let mut remove: Option<String> = None;
     let mut reconnect: Option<String> = None;
     let mut add: Option<TerminalRef> = None;
+    let mut show_mt5: Option<String> = None;
+    let mut hide = app.cfg.ui.hide_mt5;
     egui::Window::new("Terminals")
         .open(&mut open)
         .default_width(620.0)
@@ -62,6 +73,9 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                         )
                         .on_hover_text(&a.status.detail);
                         ui.horizontal(|ui| {
+                            if ui.small_button("Show MT5").clicked() {
+                                show_mt5 = Some(a.terminal.key.clone());
+                            }
                             if ui.small_button("Reconnect").clicked() {
                                 reconnect = Some(a.terminal.key.clone());
                             }
@@ -72,9 +86,44 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                         ui.end_row();
                     }
                 });
+            ui.checkbox(&mut hide, "Hide MT5 windows while connected")
+                .on_hover_text(
+                "MT5 keeps running in the background. The windows come back when mt5-fleet closes.",
+            );
             ui.separator();
             ui.strong("Add terminal");
             let f = &mut app.terminals_form;
+            if ui.button("Find terminals on this PC").clicked() {
+                f.scan();
+            }
+            if let Some(found) = &f.found {
+                let new: Vec<_> = found
+                    .iter()
+                    .filter(|t| !app.state.accounts.contains_key(&t.key))
+                    .collect();
+                if new.is_empty() {
+                    ui.label("No other terminals found.");
+                } else {
+                    ui.label(
+                        "Adding a terminal connects to the account it is logged into. Check \
+                         your prop firm's rules first.",
+                    );
+                }
+                for t in new {
+                    ui.horizontal(|ui| {
+                        if ui.button("Add").clicked() {
+                            add = Some(t.clone());
+                        }
+                        ui.label(&t.label);
+                        ui.weak(&t.exe_path);
+                        if t.portable {
+                            ui.weak("portable");
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+            ui.label("Or enter the path:");
             ui.horizontal(|ui| {
                 ui.label("terminal64.exe");
                 ui.add(
@@ -94,11 +143,15 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
                     "Launch with /portable. Use this for extra copies installed side by side.",
                 );
             });
-            if ui.button("Add").clicked() {
+            if ui.button("Add this path").clicked() {
                 match validate(f) {
                     Ok(t) => {
                         add = Some(t);
-                        *f = AddForm::default();
+                        let found = f.found.take();
+                        *f = AddForm {
+                            found,
+                            ..Default::default()
+                        };
                     }
                     Err(e) => f.error = Some(e),
                 }
@@ -108,6 +161,17 @@ pub fn show(ctx: &egui::Context, app: &mut FleetApp) {
             }
         });
     app.show_terminals = open;
+    if hide != app.cfg.ui.hide_mt5 {
+        app.cfg.ui.hide_mt5 = hide;
+        app.mt5_shown.clear();
+        if !hide {
+            app.restore_mt5_windows();
+        }
+        app.touch_config();
+    }
+    if let Some(k) = show_mt5 {
+        app.show_mt5(&k);
+    }
     if let Some(t) = add {
         app.add_terminal(t);
     }

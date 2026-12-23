@@ -134,6 +134,7 @@ enum SlotCmd {
     Execute { items: Vec<QueuedOp> },
     LoadSymbols,
     LoadMarketData(String),
+    LoadRates(Op),
     Reconnect,
     Stop,
 }
@@ -173,6 +174,24 @@ fn run_router(cfg: ProcessConfig, rx: Receiver<FleetCommand>, evt: Sender<FleetE
             FleetCommand::LoadSymbols(key) => send_slot(&slots, &key, SlotCmd::LoadSymbols),
             FleetCommand::LoadMarketData { key, symbol } => {
                 send_slot(&slots, &key, SlotCmd::LoadMarketData(symbol))
+            }
+            FleetCommand::LoadRates {
+                key,
+                symbol,
+                timeframe,
+                start,
+                count,
+            } => {
+                let op = Op::Rates {
+                    symbol,
+                    timeframe,
+                    start,
+                    count,
+                };
+                match op.validate() {
+                    Ok(()) => send_slot(&slots, &key, SlotCmd::LoadRates(op)),
+                    Err(message) => drop(evt.send(FleetEvent::RatesFailed { key, message })),
+                }
             }
             FleetCommand::Execute { batch_id, ops } => {
                 let mut per_key: HashMap<AccountKey, Vec<QueuedOp>> = HashMap::new();
@@ -260,6 +279,7 @@ enum Pending {
     Symbols,
     Spec,
     Tick,
+    Rates,
     /// A read asked before the connection or account changed. Its answer may be old
     /// data, so it is ignored. Kept for the read timeout.
     VoidRead,
@@ -541,7 +561,7 @@ impl Slot {
                 }
                 self.pump();
             }
-            SlotCmd::LoadSymbols | SlotCmd::LoadMarketData(_)
+            SlotCmd::LoadSymbols | SlotCmd::LoadMarketData(_) | SlotCmd::LoadRates(_)
                 if self.reads_pending() + 2 > MAX_PENDING_READS =>
             {
                 self.log("worker is slow to answer; market data request dropped");
@@ -562,6 +582,11 @@ impl Slot {
                         Pending::Spec,
                     );
                     self.request(Op::Tick { symbol }, None, Pending::Tick);
+                }
+            }
+            SlotCmd::LoadRates(op) => {
+                if self.is_online() {
+                    self.request(op, None, Pending::Rates);
                 }
             }
             SlotCmd::Reconnect => {
@@ -682,7 +707,10 @@ impl Slot {
     /// reconnect or account switch although it was read before. Never forward those.
     fn void_reads(&mut self) {
         for (p, _) in self.pending.values_mut() {
-            if matches!(p, Pending::Symbols | Pending::Spec | Pending::Tick) {
+            if matches!(
+                p,
+                Pending::Symbols | Pending::Spec | Pending::Tick | Pending::Rates
+            ) {
                 *p = Pending::VoidRead;
             }
         }
@@ -755,6 +783,16 @@ impl Slot {
                 Ok(tick) => drop(self.evt.send(FleetEvent::Tick { key, tick })),
                 Err(e) => self.log(format!("tick failed: {}", e.message)),
             },
+            Pending::Rates => {
+                let e = match outcome.and_then(|v| decode(results::rates(v))) {
+                    Ok(rates) => FleetEvent::Rates { key, rates },
+                    Err(e) => FleetEvent::RatesFailed {
+                        key,
+                        message: e.message,
+                    },
+                };
+                let _ = self.evt.send(e);
+            }
             Pending::Trade { batch_id, index } => {
                 if self.in_flight.is_some_and(|(fid, _)| fid == id) {
                     self.in_flight = None;

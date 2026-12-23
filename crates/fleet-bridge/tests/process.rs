@@ -161,6 +161,35 @@ fn handshake_snapshots_and_market_data() {
 }
 
 #[test]
+fn price_history_and_its_errors_arrive() {
+    require_python!();
+    let root = temp_root("rates");
+    let t = terminal(&root, "normal", "a");
+    let b = backend();
+    b.send(FleetCommand::AddTerminal(t.clone()));
+    collect(&b, Duration::from_secs(10), |ev| connected(ev, &t.key));
+    for (symbol, count) in [("EURUSD", 5), ("NOPE", 5), ("EURUSD", 0)] {
+        b.send(FleetCommand::LoadRates {
+            key: t.key.clone(),
+            symbol: symbol.into(),
+            timeframe: fleet_core::model::Timeframe::H1,
+            start: 0,
+            count,
+        });
+    }
+    let failed = |ev: &[FleetEvent]| {
+        let f = |e: &&FleetEvent| matches!(e, FleetEvent::RatesFailed { .. });
+        ev.iter().filter(f).count()
+    };
+    let got = |ev: &[FleetEvent]| {
+        ev.iter()
+            .any(|e| matches!(e, FleetEvent::Rates { rates, .. } if rates.bars.len() == 5))
+    };
+    let ev = collect(&b, Duration::from_secs(5), |ev| got(ev) && failed(ev) == 2);
+    assert!(got(&ev) && failed(&ev) == 2, "{ev:#?}");
+}
+
+#[test]
 fn ops_sequential_per_account_parallel_across() {
     require_python!();
     let root = temp_root("seq");

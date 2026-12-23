@@ -153,6 +153,49 @@ impl Sim {
         })
     }
 
+    /// History is a fixed curve over time; the current bar ends at the live price.
+    fn rates(&self, sym: &str, tf: Timeframe, start: u32, count: u32) -> Option<Rates> {
+        const HISTORY: i64 = 3_000;
+        let (_, base, ..) = SYMBOLS.iter().find(|(s, ..)| *s == sym)?;
+        let live = self.tick(sym)?.bid;
+        let curve = |t: i64| {
+            let x = t as f64 / tf.seconds() as f64;
+            base * (1.0
+                + 0.002 * (x / 47.0).sin()
+                + 0.0008 * (x / 7.3).sin()
+                + 0.0004 * (x * 1.7).sin())
+        };
+        let now = self.time / tf.seconds();
+        let last = now - i64::from(start);
+        let first = (last - i64::from(count) + 1).max(now - HISTORY);
+        let bars = (first..=last)
+            .map(|n| {
+                let time = n * tf.seconds();
+                let open = curve(time);
+                let close = if n == now {
+                    live
+                } else {
+                    curve(time + tf.seconds())
+                };
+                let wick = base * 0.0003 * (1.0 + (n as f64 * 2.3).sin().abs());
+                Bar {
+                    time,
+                    open,
+                    high: open.max(close) + wick,
+                    low: open.min(close) - wick,
+                    close,
+                    volume: 100 + n.unsigned_abs() % 400,
+                }
+            })
+            .collect();
+        Some(Rates {
+            symbol: sym.into(),
+            timeframe: tf,
+            start,
+            bars,
+        })
+    }
+
     fn handle(&mut self, cmd: FleetCommand) {
         match cmd {
             FleetCommand::AddTerminal(t) => {
@@ -211,6 +254,22 @@ impl Sim {
                     });
                     self.emit(FleetEvent::Tick { key, tick });
                 }
+            }
+            FleetCommand::LoadRates {
+                key,
+                symbol,
+                timeframe,
+                start,
+                count,
+            } => {
+                let e = match self.rates(&symbol, timeframe, start, count) {
+                    Some(rates) => FleetEvent::Rates { key, rates },
+                    None => FleetEvent::RatesFailed {
+                        key,
+                        message: format!("unknown symbol {symbol}"),
+                    },
+                };
+                self.emit(e);
             }
             FleetCommand::Execute { batch_id, ops } => {
                 for (
@@ -548,6 +607,23 @@ mod tests {
             _ => unreachable!(),
         }
         b.send(FleetCommand::Shutdown);
+    }
+
+    #[test]
+    fn mock_serves_history_up_to_the_live_price() {
+        let (tx, _rx) = mpsc::channel();
+        let sim = Sim::new(tx);
+        let r = sim.rates("EURUSD", Timeframe::M5, 0, 100).unwrap();
+        assert_eq!(r.bars.len(), 100);
+        assert!(r.bars.windows(2).all(|w| w[1].time - w[0].time == 300));
+        assert_eq!(r.bars[99].close, sim.tick("EURUSD").unwrap().bid);
+        assert!(r.bars.iter().all(|b| b.low <= b.open.min(b.close)));
+        assert!(sim
+            .rates("EURUSD", Timeframe::M5, 5_000, 100)
+            .unwrap()
+            .bars
+            .is_empty());
+        assert!(sim.rates("NOPE", Timeframe::M5, 0, 1).is_none());
     }
 
     #[test]
