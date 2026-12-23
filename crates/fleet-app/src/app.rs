@@ -398,6 +398,10 @@ pub fn state_color(state: ConnState) -> Color32 {
 }
 
 #[cfg(test)]
+#[path = "live_test.rs"]
+mod live_test;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
