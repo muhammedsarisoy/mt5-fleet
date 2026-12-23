@@ -22,6 +22,11 @@ const SERVER: &str = "MetaQuotes-Demo";
 const MAGIC: u64 = 990_012;
 type Res<T = ()> = Result<T, String>;
 
+thread_local! {
+    /// The demo accounts this test run started with, checked to be empty.
+    static START: std::cell::RefCell<BTreeMap<AccountKey, AccountId>> = Default::default();
+}
+
 fn wait(app: &mut FleetApp, secs: u64, what: &str, f: impl Fn(&FleetApp) -> bool) -> Res {
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -50,13 +55,15 @@ fn counts(app: &FleetApp, keys: &[AccountKey], positions: usize, orders: usize) 
 /// Checked right before every send and before rules are saved, without reading new
 /// events in between, so nothing can bind to an account that logged in meanwhile.
 fn demo_only(app: &FleetApp, keys: &[AccountKey]) -> Res {
-    let ok = keys
-        .iter()
-        .all(|k| snap(app, k).is_some_and(|s| s.account.server == SERVER));
+    let start = START.with_borrow(Clone::clone);
+    let ok = keys.iter().all(|k| {
+        let id = app.account_id(k);
+        id.as_ref().is_some_and(|i| i.server == SERVER) && id.as_ref() == start.get(k)
+    });
     if ok {
         Ok(())
     } else {
-        Err("a terminal left the demo server; stopping".into())
+        Err("a terminal is on another account than at the start; stopping".into())
     }
 }
 
@@ -310,6 +317,8 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
         })
         .collect();
     let keys: Vec<AccountKey> = terminals.iter().map(|t| t.key.clone()).collect();
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(unique.len(), keys.len(), "each terminal only once");
     let script = fleet_bridge::locate_worker_script().expect("worker script");
     let backend = fleet_bridge::ProcessBackend::start(fleet_bridge::ProcessConfig::new(script));
     let cfg = AppConfig {
@@ -335,6 +344,9 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
         app.state.duplicates(&keys, Instant::now()).is_empty(),
         "each terminal needs its own account"
     );
+
+    let ids = keys.iter().map(|k| (k.clone(), app.account_id(k).unwrap()));
+    START.set(ids.collect());
 
     let result = scenario(&mut app, &keys);
     if result.is_err() {
@@ -364,11 +376,12 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
             })
             .sum();
         // A failed op is not sent again here either, only refusals by the terminal itself.
-        let clean = app
-            .state
-            .results
-            .iter()
-            .all(|r| matches!(&r.result, Ok(t) if t.is_success() || t.retcode == 10027));
+        let clean = app.flatten_retried.is_empty()
+            && app
+                .state
+                .results
+                .iter()
+                .all(|r| matches!(&r.result, Ok(t) if t.is_success() || t.retcode == 10027));
         if ours > 0 && !clean {
             println!("{ours} test position(s)/order(s) left open: close them in MT5");
         } else if ours > 0 {

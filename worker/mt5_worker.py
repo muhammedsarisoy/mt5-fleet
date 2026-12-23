@@ -258,7 +258,8 @@ class Worker:
             "margin_free": float(a.margin_free),
             "margin_level": float(a.margin_level or 0.0),
             "trade_allowed": bool(a.trade_allowed),
-            "trade_expert": bool(ti.trade_allowed) if ti is not None else False,
+            # Both switches make order_send fail with 10027.
+            "trade_expert": ti is not None and bool(ti.trade_allowed) and not bool(getattr(ti, "tradeapi_disabled", False)),
         }
 
     def _position(self, p: Any) -> dict[str, Any]:
