@@ -504,11 +504,12 @@ impl FleetApp {
         }
         let title = format!("AUTO-FLATTEN {}", self.state.label(key));
         // Never waits for a running batch: risk actions go out immediately.
-        self.execute(ops, title);
+        self.execute(ops.clone(), title);
+        self.watch_flatten(key, &snap, ops);
     }
 }
 
-fn ticket_exists(s: &fleet_core::model::AccountSnapshot, op: &Op) -> bool {
+pub fn ticket_exists(s: &fleet_core::model::AccountSnapshot, op: &Op) -> bool {
     match op {
         Op::ClosePosition { ticket, .. } | Op::ModifyPosition { ticket, .. } => {
             s.positions.iter().any(|p| p.ticket == *ticket)

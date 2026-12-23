@@ -8,7 +8,7 @@
 //!
 //! The number after `|` is 1 for portable terminals. Start the terminals first.
 //! Nothing is sent unless every account is on `MetaQuotes-Demo` and has no open
-//! positions or orders. No trade is ever retried.
+//! positions or orders. Run with `--test-threads=1`: the tests share the accounts.
 
 use fleet_core::fleet::{BulkAction, BulkFilter};
 use fleet_core::model::{AccountSnapshot, TradeResult};
@@ -129,6 +129,22 @@ fn bulk(action: BulkAction, keys: &[AccountKey]) -> ConfirmSource {
     }
 }
 
+/// Saves a one cent daily loss limit with auto-flatten for every account.
+fn arm(app: &mut FleetApp, keys: &[AccountKey]) {
+    for k in keys {
+        let s = snap(app, k).unwrap();
+        let rules = RiskRules {
+            daily_loss: Some(Limit::Money(0.01)),
+            on_breach: BreachAction::FlattenAndBlock,
+            ..RiskRules::new(s.account.balance)
+        };
+        let id = app.account_id(k).unwrap();
+        app.cfg.risk.insert(k.clone(), rules);
+        app.cfg.risk_owner.insert(k.clone(), id);
+        app.refresh_risk(k);
+    }
+}
+
 fn scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     let n = keys.len();
     // Symbols are loaded by the UI while the ticket is open.
@@ -150,18 +166,7 @@ fn scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     order(app, keys, EntryChoice::Limit, &limit)?;
     wait(app, 10, "pending orders", |a| counts(a, keys, 0, 1))?;
     app.cfg.risk_state.clear();
-    for k in keys {
-        let s = snap(app, k).unwrap();
-        let rules = RiskRules {
-            daily_loss: Some(Limit::Money(0.01)),
-            on_breach: BreachAction::FlattenAndBlock,
-            ..RiskRules::new(s.account.balance)
-        };
-        let id = app.account_id(k).unwrap();
-        app.cfg.risk.insert(k.clone(), rules);
-        app.cfg.risk_owner.insert(k.clone(), id);
-        app.refresh_risk(k);
-    }
+    arm(app, keys);
     let manual = app.next_batch + 1;
     order(app, keys, EntryChoice::Market, "")?;
     wait(app, 30, "auto-flatten", |a| {
@@ -200,9 +205,80 @@ fn scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     }
 }
 
+/// Presses the Algo Trading button of one demo terminal and waits until it took effect.
+fn set_algo(app: &mut FleetApp, key: &AccountKey, on: bool) -> Res {
+    let is = |a: &FleetApp| snap(a, key).is_some_and(|s| s.account.trade_expert == on);
+    if is(app) {
+        return Ok(());
+    }
+    let script = r#"
+$p = Get-Process terminal64 | Where-Object { $_.Path -eq $env:FLEET_EXE }
+if (@($p).Count -ne 1 -or $p.MainWindowTitle -notmatch 'MetaQuotes-Demo') { exit 1 }
+Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);'
+if (-not [W.U]::PostMessage($p.MainWindowHandle, 0x0111, [IntPtr]32851, [IntPtr]::Zero)) { exit 1 }
+"#;
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .env("FLEET_EXE", &app.state.accounts[key].terminal.exe_path)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("could not press Algo Trading".into());
+    }
+    wait(app, 10, "Algo Trading switch", is)
+}
+
+/// Algo Trading is off on the first terminal when its limit is breached.
+fn algo_off_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
+    app.request_symbols(keys);
+    wait(app, 20, "symbols", |a| {
+        keys.iter().all(|k| a.state.accounts[k].symbols_loaded)
+    })?;
+    order(app, keys, EntryChoice::Market, "")?;
+    wait(app, 10, "positions open", |a| counts(a, keys, 1, 0))?;
+    let off = &keys[0];
+    set_algo(app, off, false)?;
+    // The spread is already lost, so these rules are breached at once.
+    app.cfg.risk_state.clear();
+    let first = app.next_batch + 1;
+    arm(app, keys);
+    wait(app, 20, "flatten results", |a| !a.busy())?;
+    wait(app, 10, "alert", |a| {
+        a.flattens.get(off).is_some_and(|w| w.alert().is_some())
+    })?;
+    println!("alert: {}", app.flattens[off].alert().unwrap_or_default());
+    wait(app, 10, "other accounts flat", |a| {
+        counts(a, &keys[1..], 0, 0)
+    })?;
+    let _ = wait(app, 3, "", |_| false);
+    let sent = first + keys.len() as u64 - 1;
+    if app.next_batch != sent || !counts(app, &keys[..1], 1, 0) {
+        return Err("nothing may be sent while Algo Trading is off".into());
+    }
+    set_algo(app, off, true)?;
+    wait(app, 15, "retry closed the position", |a| {
+        counts(a, keys, 0, 0) && a.flattens.is_empty() && !a.busy()
+    })?;
+    if app.next_batch != sent + 1 {
+        return Err("expected exactly one retry batch".into());
+    }
+    println!("retry closed the position after Algo Trading came back");
+    Ok(())
+}
+
 #[test]
 #[ignore = "sends orders to live MetaQuotes demo accounts"]
 fn live_demo_orders_bulk_and_auto_flatten() {
+    run(scenario);
+}
+
+#[test]
+#[ignore = "sends orders to live MetaQuotes demo accounts and toggles Algo Trading"]
+fn live_demo_flatten_retry_after_algo_off() {
+    run(algo_off_scenario);
+}
+
+fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
     let list = std::env::var("MT5_FLEET_LIVE_DEMO").expect("set MT5_FLEET_LIVE_DEMO");
     let terminals: Vec<TerminalRef> = list
         .split(';')
@@ -241,8 +317,21 @@ fn live_demo_orders_bulk_and_auto_flatten() {
 
     let result = scenario(&mut app, &keys);
     if result.is_err() {
+        for r in &app.state.results {
+            match &r.result {
+                Ok(t) => println!("  op #{} {}: retcode {}", r.batch_id, r.index, t.retcode),
+                Err(e) => println!(
+                    "  op #{} {}: {:?} {}",
+                    r.batch_id, r.index, e.code, e.message
+                ),
+            }
+        }
         // One cleanup pass over our own orders, from a fresh snapshot.
         app.confirm = None;
+        app.flattens.clear();
+        for k in &keys {
+            println!("Algo Trading back on: {:?}", set_algo(&mut app, k, true));
+        }
         let _ = wait(&mut app, 20, "", |a| !a.busy());
         let _ = wait(&mut app, 2, "", |_| false);
         let ours: usize = keys

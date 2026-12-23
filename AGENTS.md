@@ -30,7 +30,8 @@ verilen **task kartı** (`docs/tasks/Txx-*.md`) belirler.
 3. **Görev kapsamında kal.** Kartta olmayan refactor, toplu yeniden adlandırma ya da format değişikliği yapma.
    Gerekli gördüğün ek işi PR açıklamasında "Öneriler" başlığıyla yaz.
 4. **Para güvenliği** (ihlal = PR reddi):
-   * Trade işlemleri **asla** otomatik tekrar denenmez. Tek istisna 10030 filling fallback'tir (PROTOCOL'e bak).
+   * Trade işlemleri **asla** otomatik tekrar denenmez. İki istisna var: 10030 filling fallback (PROTOCOL'e bak) ve
+     auto-flatten'ın 10027 (Algo Trading kapalı) ile reddedilen emirleri; bunlar Algo açılınca bir kez daha denenir.
    * Worker çökerse yoldaki emirler "durum bilinmiyor" hatasıyla raporlanır, yeniden gönderilmez.
    * Lot her zaman aşağı yuvarlanır. Kullanıcı onayı (plan dialog) olmadan hiçbir trade op gönderilmez.
    * Şifre, login ya da token saklanmaz, loglanmaz, gönderilmez.

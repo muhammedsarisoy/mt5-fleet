@@ -9,6 +9,7 @@
 mod actions;
 mod app;
 mod config;
+mod flatten_watch;
 mod orders;
 mod retcodes;
 mod risk_loop;
