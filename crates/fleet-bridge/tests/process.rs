@@ -552,3 +552,39 @@ fn v2_worker_that_ignores_server_identity_is_refused() {
     assert!(ev.iter().any(|e| matches!(e, FleetEvent::Status { status, .. } if status.detail.contains("protocol v2"))), "{ev:#?}");
     assert!(!connected(&ev, &t.key));
 }
+
+#[test]
+fn answers_read_before_a_reconnect_or_account_switch_are_dropped() {
+    require_python!();
+    let root = temp_root("oldspec");
+    for mode in ["latespec", "switchspec"] {
+        let b = backend();
+        let t = terminal(&root, mode, "A");
+        b.send(FleetCommand::AddTerminal(t.clone()));
+        let up = collect(&b, Duration::from_secs(8), |e| {
+            connected(e, &t.key) && e.iter().any(|x| matches!(x, FleetEvent::Snapshot { .. }))
+        });
+        assert!(connected(&up, &t.key), "{mode}: {up:?}");
+        let load = || FleetCommand::LoadMarketData {
+            key: t.key.clone(),
+            symbol: "EURUSD".into(),
+        };
+        // First answer is old data (tick value 999); the second request gets fresh data.
+        b.send(load());
+        let ev = collect(&b, Duration::from_millis(1_800), |_| false);
+        b.send(load());
+        let more = collect(&b, Duration::from_secs(8), |e| {
+            e.iter().any(|x| matches!(x, FleetEvent::SymbolSpec { .. }))
+        });
+        let values: Vec<f64> = ev
+            .iter()
+            .chain(&more)
+            .filter_map(|x| match x {
+                FleetEvent::SymbolSpec { spec, .. } => Some(spec.tick_value),
+                _ => None,
+            })
+            .collect();
+        assert!(!values.is_empty(), "{mode}: fresh data still arrives");
+        assert!(values.iter().all(|v| *v == 1.0), "{mode}: {values:?}");
+    }
+}

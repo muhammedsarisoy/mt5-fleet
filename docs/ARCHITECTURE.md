@@ -44,4 +44,5 @@
 ## Data on disk
 
 `%APPDATA%\mt5-fleet\config.json`: terminals (path, label, portable), risk rules per account,
-risk state (day anchor, peak equity), UI preferences. Writes go to a temp file, then a rename.
+the account those rules were saved for,
+risk state (day anchor, peak equity, auto-flatten latch), UI preferences. Writes go to a temp file, then a rename.

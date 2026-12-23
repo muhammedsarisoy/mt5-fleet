@@ -11,7 +11,7 @@ use fleet_core::protocol::WorkerError;
 /// A snapshot older than this marks the account stale.
 pub const STALE_AFTER: Duration = Duration::from_secs(3);
 pub const LOG_CAPACITY: usize = 500;
-pub const RESULT_CAPACITY: usize = 200;
+pub const RESULT_CAPACITY: usize = 2_000;
 
 #[derive(Debug, Clone)]
 pub struct AccountView {
@@ -20,6 +20,8 @@ pub struct AccountView {
     pub snapshot: Option<AccountSnapshot>,
     pub snapshot_at: Option<Instant>,
     pub symbols: Vec<String>,
+    /// The symbol list arrived (it may be empty).
+    pub symbols_loaded: bool,
     pub specs: HashMap<String, SymbolSpec>,
     pub ticks: HashMap<String, (Tick, Instant)>,
     pub selected: bool,
@@ -36,6 +38,7 @@ impl AccountView {
             snapshot: None,
             snapshot_at: None,
             symbols: Vec::new(),
+            symbols_loaded: false,
             specs: HashMap::new(),
             ticks: HashMap::new(),
             selected: false,
@@ -48,6 +51,21 @@ impl AccountView {
 
     pub fn snapshot_age(&self, now: Instant) -> Option<Duration> {
         self.snapshot_at.map(|t| now.saturating_duration_since(t))
+    }
+
+    /// Specs can change while offline, so nothing is reused after a reconnect.
+    fn clear_market_data(&mut self) {
+        self.symbols.clear();
+        self.symbols_loaded = false;
+        self.specs.clear();
+        self.ticks.clear();
+    }
+
+    /// Connected, with a recent snapshot of a logged-in account.
+    pub fn is_live(&self, now: Instant) -> bool {
+        self.is_connected()
+            && !self.is_stale(now)
+            && self.snapshot.as_ref().is_some_and(|s| s.account.login != 0)
     }
 
     pub fn is_stale(&self, now: Instant) -> bool {
@@ -126,8 +144,42 @@ impl FleetState {
             .collect()
     }
 
+    /// Among the live `keys`, terminals logged into an account that an earlier key already
+    /// covers. Maps the duplicate to the terminal that is kept.
+    pub fn duplicates(
+        &self,
+        keys: &[AccountKey],
+        now: Instant,
+    ) -> BTreeMap<AccountKey, AccountKey> {
+        let mut seen: HashMap<(u64, &str), &AccountKey> = HashMap::new();
+        let mut out = BTreeMap::new();
+        for k in keys {
+            let live = self.accounts.get(k).filter(|a| a.is_live(now));
+            let Some(s) = live.and_then(|a| a.snapshot.as_ref()) else {
+                continue;
+            };
+            let id = (s.account.login, s.account.server.as_str());
+            match seen.get(&id) {
+                Some(first) if *first != k => {
+                    out.insert(k.clone(), (*first).clone());
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(id, k);
+                }
+            }
+        }
+        out
+    }
+
     pub fn connected_count(&self) -> usize {
         self.accounts.values().filter(|a| a.is_connected()).count()
+    }
+
+    /// Market data is accepted only while connected: an offline terminal answers from
+    /// its own cache.
+    fn online_mut(&mut self, key: &AccountKey) -> Option<&mut AccountView> {
+        self.accounts.get_mut(key).filter(|a| a.is_connected())
     }
 
     /// Applies one backend event. `now` is injected for testability.
@@ -145,27 +197,40 @@ impl FleetState {
                     self.push_log(Some(&key), msg, is_error);
                 }
                 if let Some(a) = self.accounts.get_mut(&key) {
+                    let was = a.status.state;
+                    if status.state != ConnState::Connected || was != ConnState::Connected {
+                        a.clear_market_data();
+                    }
                     a.status = status;
                 }
             }
             FleetEvent::Snapshot { key, snapshot } => {
                 if let Some(a) = self.accounts.get_mut(&key) {
+                    // Symbols, specs and ticks belong to one account.
+                    let switched = a.snapshot.as_ref().is_some_and(|old| {
+                        old.account.login != snapshot.account.login
+                            || old.account.server != snapshot.account.server
+                    });
+                    if switched {
+                        a.clear_market_data();
+                    }
                     a.snapshot = Some(snapshot);
                     a.snapshot_at = Some(now);
                 }
             }
             FleetEvent::Symbols { key, symbols } => {
-                if let Some(a) = self.accounts.get_mut(&key) {
+                if let Some(a) = self.online_mut(&key) {
                     a.symbols = symbols;
+                    a.symbols_loaded = true;
                 }
             }
             FleetEvent::SymbolSpec { key, spec } => {
-                if let Some(a) = self.accounts.get_mut(&key) {
+                if let Some(a) = self.online_mut(&key) {
                     a.specs.insert(spec.name.clone(), spec);
                 }
             }
             FleetEvent::Tick { key, tick } => {
-                if let Some(a) = self.accounts.get_mut(&key) {
+                if let Some(a) = self.online_mut(&key) {
                     a.ticks.insert(tick.symbol.clone(), (tick, now));
                 }
             }

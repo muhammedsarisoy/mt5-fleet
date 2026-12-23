@@ -102,7 +102,8 @@ impl RiskState {
     /// Call on every snapshot. Resets the anchor on a new server day.
     pub fn update(&mut self, account: &AccountInfo, server_time: i64) {
         let day = server_day(server_time);
-        if day != self.day {
+        // Only forward: the server clock is a symbol's last tick time and can step back.
+        if day > self.day {
             self.day = day;
             self.day_anchor = account.balance.max(account.equity);
         }
@@ -300,6 +301,8 @@ mod tests {
         assert_eq!(st.day_anchor, 101_000.0, "same day keeps anchor");
         st.update(&acct(99_500.0, 99_000.0), 11 * DAY + 1);
         assert_eq!(st.day_anchor, 99_500.0, "new day re-anchors");
+        st.update(&acct(90_000.0, 90_000.0), 10 * DAY + 900);
+        assert_eq!((st.day, st.day_anchor), (11, 99_500.0), "never steps back");
     }
 
     #[test]

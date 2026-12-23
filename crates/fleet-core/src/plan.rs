@@ -53,6 +53,8 @@ pub enum SkipReason {
     NotConnected,
     TradingDisabled,
     AlgoTradingOff,
+    /// Another selected terminal is logged into the same account.
+    DuplicateAccount,
     SymbolNotFound,
     /// Spec or tick for the symbol not fetched yet; bridge should fetch and re-plan.
     MissingMarketData,
@@ -166,6 +168,13 @@ fn plan_one(intent: &OrderIntent, ctx: &AccountContext<'_>) -> PlanLine {
         Ok(v) => v,
         Err(e) => return skip(SkipReason::Sizing(e.to_string())),
     };
+    // Without a usable tick value the SL risk would read as 0 and pass every limit.
+    let usable = |v: f64| v.is_finite() && v > 0.0;
+    if intent.sl.is_some() && !(usable(spec.tick_size) && usable(spec.tick_value)) {
+        return skip(SkipReason::Sizing(
+            "symbol tick size/value unknown, stop-loss risk cannot be computed".into(),
+        ));
+    }
     let stop_risk = intent
         .sl
         .map(|sl| loss_at_stop(spec, entry_price, sl, volume));
