@@ -10,7 +10,9 @@ use fleet_core::model::{Bar, Side, Timeframe};
 
 use crate::actions::ConfirmSource;
 use crate::app::FleetApp;
-use crate::chart::Source;
+use crate::chart::{lines, Handle, Source};
+use crate::orders::EntryChoice;
+use crate::ui::chart_tools;
 
 const UP: Color32 = Color32::from_rgb(38, 166, 154);
 const DOWN: Color32 = Color32::from_rgb(239, 83, 80);
@@ -163,12 +165,13 @@ fn order_bar(ui: &mut egui::Ui, app: &mut FleetApp) {
         });
     });
     if let Some(side) = side {
-        order(app, side);
+        order(app, side, None);
     }
 }
 
-/// Opens the confirm dialog for a market order on the selected accounts.
-pub fn order(app: &mut FleetApp, side: Side) {
+/// Opens the confirm dialog for an order on the selected accounts: at the market, or a
+/// pending one at a price.
+pub fn order(app: &mut FleetApp, side: Side, pending: Option<(EntryChoice, f64)>) {
     let targets = app.state.selected_keys();
     let Some(source) = &app.chart.source else {
         return;
@@ -176,9 +179,18 @@ pub fn order(app: &mut FleetApp, side: Side) {
     let mut form = app.chart.quick.clone();
     form.symbol = source.symbol.clone();
     form.side = side;
+    if let Some((entry, price)) = pending {
+        form.entry = entry;
+        form.price = price.to_string();
+    }
     match form.to_intent(app.cfg.magic, app.cfg.deviation_points) {
         Ok(intent) => {
-            let title = format!("{side:?} {} on {} account(s)", intent.symbol, targets.len());
+            let at = pending.map_or(String::new(), |(e, p)| format!(" {e:?} {p}"));
+            let title = format!(
+                "{side:?}{at} {} on {} account(s)",
+                intent.symbol,
+                targets.len()
+            );
             app.open_confirm(title, ConfirmSource::Order(intent, targets));
         }
         Err(e) => app.state.push_log(None, format!("chart order: {e}"), true),
@@ -186,7 +198,7 @@ pub fn order(app: &mut FleetApp, side: Side) {
 }
 
 /// Bid, ask and digits of the shown symbol, only while the quote is fresh.
-fn quote(app: &FleetApp) -> Option<(f64, f64, usize)> {
+pub(super) fn quote(app: &FleetApp) -> Option<(f64, f64, usize)> {
     let s = app.chart.source.as_ref()?;
     let a = app.state.accounts.get(&s.key)?;
     let (t, at) = a.ticks.get(&s.symbol)?;
@@ -194,9 +206,28 @@ fn quote(app: &FleetApp) -> Option<(f64, f64, usize)> {
     (at.elapsed() < Duration::from_secs(3)).then_some((t.bid, t.ask, digits))
 }
 
+fn view(app: &FleetApp, plot: Rect) -> Option<View> {
+    let c = &app.chart;
+    let range = visible(c.bars.len(), c.scroll, c.bar_width, plot.width());
+    let (low, high) = price_range(&c.bars[range])?;
+    Some(View {
+        plot,
+        low,
+        high,
+        count: c.bars.len(),
+        scroll: c.scroll,
+        bar_width: c.bar_width,
+    })
+}
+
 fn interact(ui: &egui::Ui, app: &mut FleetApp, r: &egui::Response, plot: Rect) {
+    let mut held = false;
+    if let Some(v) = view(app, plot) {
+        held = chart_tools::drag_line(ui, app, r, &v);
+        chart_tools::menu(app, r, &v);
+    }
     let c = &mut app.chart;
-    if r.dragged() {
+    if !held && r.dragged_by(egui::PointerButton::Primary) {
         c.scroll_by(r.drag_delta().x / c.bar_width, plot.width() / c.bar_width);
     }
     if r.hovered() {
@@ -228,8 +259,8 @@ fn request(app: &mut FleetApp, plot: Rect, now: Instant) {
 }
 
 /// Maps bars and prices to the screen.
-struct View {
-    plot: Rect,
+pub(super) struct View {
+    pub plot: Rect,
     low: f64,
     high: f64,
     count: usize,
@@ -247,11 +278,11 @@ impl View {
         let i = self.count as f32 - 1.0 - from_newest;
         (i >= 0.0 && i < self.count as f32).then_some(i as usize)
     }
-    fn y(&self, price: f64) -> f32 {
+    pub fn y(&self, price: f64) -> f32 {
         let share = (price - self.low) / (self.high - self.low);
         self.plot.bottom() - share as f32 * self.plot.height()
     }
-    fn price(&self, y: f32) -> f64 {
+    pub fn price(&self, y: f32) -> f64 {
         let share = f64::from((self.plot.bottom() - y) / self.plot.height());
         self.low + share * (self.high - self.low)
     }
@@ -316,22 +347,15 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
         return message("Waiting for an account to connect…");
     };
     let range = visible(c.bars.len(), c.scroll, c.bar_width, plot.width());
-    let Some((low, high)) = price_range(&c.bars[range.clone()]) else {
+    let Some(v) = view(app, plot) else {
         return message(c.error.as_deref().unwrap_or("Loading prices…"));
     };
+    let (low, high) = (v.low, v.high);
     let account = &app.state.accounts[&source.key];
     let digits = account
         .specs
         .get(&source.symbol)
         .map_or(5, |s| s.digits as usize);
-    let v = View {
-        plot,
-        low,
-        high,
-        count: c.bars.len(),
-        scroll: c.scroll,
-        bar_width: c.bar_width,
-    };
 
     let step = nice_step((high - low) / f64::from((plot.height() / 50.0).max(2.0)));
     let mut price = (low / step).ceil() * step;
@@ -402,12 +426,32 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
         for p in s.positions.iter().filter(|p| p.symbol == source.symbol) {
             let label = format!("{:?} {}  {:+.2}", p.side, p.volume, p.profit);
             level(p.price_open, ENTRY, label);
-            p.sl.iter().for_each(|x| level(*x, DOWN, "SL".into()));
-            p.tp.iter().for_each(|x| level(*x, UP, "TP".into()));
         }
         for o in s.orders.iter().filter(|o| o.symbol == source.symbol) {
             level(o.price, ORDER, format!("{:?} {}", o.kind, o.volume));
         }
+        for l in lines(s, &source.symbol) {
+            match l.handle {
+                Handle::PositionSl | Handle::OrderSl => level(l.price, DOWN, "SL".into()),
+                Handle::PositionTp | Handle::OrderTp => level(l.price, UP, "TP".into()),
+                Handle::Entry | Handle::Order => {}
+            }
+        }
+    }
+    for (name, value) in [("next SL", &c.quick.sl), ("next TP", &c.quick.tp)] {
+        if let Ok(price) = value.trim().replace(',', ".").parse::<f64>() {
+            level(price, Color32::GRAY, name.into());
+        }
+    }
+    if let Some((line, price)) = &c.drag {
+        let what = match line.handle {
+            Handle::Entry => "set SL / TP",
+            Handle::PositionSl | Handle::OrderSl => "move SL",
+            Handle::PositionTp | Handle::OrderTp => "move TP",
+            Handle::Order => "move order",
+        };
+        level(*price, Color32::WHITE, format!("{what}: {price:.digits$}"));
+        tag(v.y(*price), format!("{price:.digits$}"), ENTRY);
     }
     if let Some((bid, _, _)) = quote(app).filter(|q| q.0 > low && q.0 < high) {
         level(bid, Color32::GRAY, String::new());
@@ -447,6 +491,10 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
         font.clone(),
         text,
     );
+    if let Some(n) = &c.note {
+        let at = plot.min + vec2(6.0, 36.0);
+        painter.text(at, Align2::LEFT_TOP, n, font.clone(), ORDER);
+    }
     if let Some(e) = &c.error {
         let at = plot.min + vec2(6.0, 20.0);
         painter.text(

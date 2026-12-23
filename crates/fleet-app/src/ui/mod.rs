@@ -1,5 +1,6 @@
 pub mod bulk;
 pub mod chart;
+pub mod chart_tools;
 pub mod confirm;
 pub mod dashboard;
 pub mod detail;

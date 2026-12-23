@@ -1172,7 +1172,7 @@ mod tests {
         );
         assert!(text.contains("SELL  1.09990") && text.contains("BUY  1.10000"));
 
-        ui::chart::order(&mut app, Side::Sell);
+        ui::chart::order(&mut app, Side::Sell, None);
         assert!(
             rec.batches().is_empty(),
             "nothing is sent without the dialog"
@@ -1182,6 +1182,147 @@ mod tests {
             &rec.batches()[0][0].op,
             Op::MarketOrder { side: Side::Sell, volume, .. } if *volume == 0.01
         ));
+
+        // A right-click order at a price, then a dragged entry line.
+        app.batches.clear();
+        let pending = Some((crate::orders::EntryChoice::Limit, 1.095));
+        ui::chart::order(&mut app, Side::Buy, pending);
+        app.send_confirmed();
+        assert!(matches!(
+            &rec.batches()[1][0].op,
+            Op::PendingOrder { kind: fleet_core::model::PendingKind::BuyLimit, price, .. }
+                if *price == 1.095
+        ));
+        app.batches.clear();
+        let snap = app.state.accounts[&key].snapshot.clone().unwrap();
+        let line = crate::chart::lines(&snap, "EURUSD").remove(0);
+        ui::chart_tools::drop_line(&mut app, &line, 1.2);
+        assert_eq!(rec.batches().len(), 2, "the dialog comes first");
+        app.send_confirmed();
+        let sent = &rec.batches()[2][0];
+        assert_eq!((sent.key.as_str(), sent.expected_login), (key.as_str(), 1));
+        let want = Op::ModifyPosition {
+            ticket: 7,
+            sl: None,
+            tp: Some(1.2),
+        };
+        assert_eq!(sent.op, want);
+    }
+
+    #[test]
+    fn mouse_drags_a_stop_and_right_click_offers_orders() {
+        use egui::{Event, PointerButton, Pos2};
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        market_data(&mut app, &key, Instant::now());
+        app.state.accounts.get_mut(&key).unwrap().selected = true;
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut FleetApp, events: Vec<Event>| -> Vec<(String, egui::Rect)> {
+            time += 0.1;
+            let size = egui::vec2(1200.0, 720.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.central(ctx));
+            let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => {
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    Some((t.galley.text().to_string(), rect))
+                }
+                _ => None,
+            });
+            texts.collect()
+        };
+        let find = |texts: &[(String, egui::Rect)], what: &str| {
+            texts.iter().find(|t| t.0.contains(what)).map(|t| t.1)
+        };
+        let button = |pos: Pos2, button: PointerButton, pressed: bool| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut app, vec![]);
+        let bars = (0..300).map(|n| fleet_core::model::Bar {
+            time: n * 900,
+            open: 1.09,
+            high: 1.11,
+            low: 1.08,
+            close: 1.1,
+            volume: 5,
+        });
+        let rates = fleet_core::model::Rates {
+            symbol: "EURUSD".into(),
+            timeframe: app.chart.timeframe,
+            start: 0,
+            bars: bars.collect(),
+        };
+        let k = key.clone();
+        app.on_event(FleetEvent::Rates { key: k, rates }, Instant::now());
+        let texts = frame(&mut app, vec![]);
+        // The label sits just above its line.
+        let label = find(&texts, "Buy 1 ").expect("entry line");
+        let on_line = Pos2::new(600.0, label.bottom() + 1.0);
+        let below = on_line + egui::vec2(0.0, 40.0);
+        let scroll = app.chart.scroll;
+
+        frame(&mut app, vec![Event::PointerMoved(on_line)]);
+        frame(
+            &mut app,
+            vec![button(on_line, PointerButton::Primary, true)],
+        );
+        frame(&mut app, vec![Event::PointerMoved(below)]);
+        let texts = frame(&mut app, vec![Event::PointerMoved(below)]);
+        assert!(find(&texts, "set SL / TP").is_some());
+        assert!(app.confirm.is_none());
+        frame(&mut app, vec![button(below, PointerButton::Primary, false)]);
+        let c = app.confirm.clone().expect("dropping opens the dialog");
+        let Op::ModifyPosition {
+            sl: Some(sl),
+            tp: None,
+            ..
+        } = c.exec[0].op
+        else {
+            panic!("{:?}", c.exec);
+        };
+        assert!(sl > 1.08 && sl < 1.1, "{sl}");
+        assert_eq!(app.chart.scroll, scroll, "the chart did not scroll");
+        assert!(rec.batches().is_empty());
+        app.confirm = None;
+
+        // Dragging an empty place scrolls and changes nothing.
+        let empty = on_line + egui::vec2(0.0, 80.0);
+        frame(&mut app, vec![Event::PointerMoved(empty)]);
+        frame(&mut app, vec![button(empty, PointerButton::Primary, true)]);
+        let moved = empty + egui::vec2(60.0, 0.0);
+        frame(&mut app, vec![Event::PointerMoved(moved)]);
+        frame(&mut app, vec![button(moved, PointerButton::Primary, false)]);
+        assert!(app.confirm.is_none() && app.chart.scroll > scroll);
+
+        frame(
+            &mut app,
+            vec![button(moved, PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            vec![button(moved, PointerButton::Secondary, false)],
+        );
+        let texts = frame(&mut app, vec![]);
+        let item = find(&texts, "Buy Limit, 0.01 lots").expect("menu").center();
+        frame(&mut app, vec![Event::PointerMoved(item)]);
+        frame(&mut app, vec![button(item, PointerButton::Primary, true)]);
+        frame(&mut app, vec![button(item, PointerButton::Primary, false)]);
+        let c = app.confirm.clone().expect("the menu opens the dialog");
+        assert!(
+            matches!(&c.exec[0].op, Op::PendingOrder { price, .. } if *price < 1.0999),
+            "{:?}",
+            c.exec
+        );
+        assert!(rec.batches().is_empty());
     }
 
     #[test]

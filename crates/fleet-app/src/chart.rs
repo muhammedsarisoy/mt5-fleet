@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use fleet_core::backend::FleetCommand;
-use fleet_core::model::{AccountKey, Bar, Rates, Timeframe};
+use fleet_core::model::{AccountKey, AccountSnapshot, Bar, Rates, Side, Timeframe};
+use fleet_core::plan::validate_stops;
+use fleet_core::protocol::Op;
 
 use crate::orders::TicketForm;
 use crate::risk_loop::AccountId;
@@ -29,6 +31,99 @@ pub struct Source {
     pub timeframe: Timeframe,
 }
 
+/// What a line on the chart stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    /// Open price of a position. It cannot move: dragging it sets SL or TP.
+    Entry,
+    PositionSl,
+    PositionTp,
+    /// Price of a pending order.
+    Order,
+    OrderSl,
+    OrderTp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub ticket: u64,
+    pub handle: Handle,
+    pub price: f64,
+}
+
+/// The lines of one symbol that can be dragged.
+pub fn lines(snap: &AccountSnapshot, symbol: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut add = |ticket, handle, price: Option<f64>| {
+        out.extend(price.map(|price| Line {
+            ticket,
+            handle,
+            price,
+        }));
+    };
+    for p in snap.positions.iter().filter(|p| p.symbol == symbol) {
+        add(p.ticket, Handle::PositionSl, p.sl);
+        add(p.ticket, Handle::PositionTp, p.tp);
+        add(p.ticket, Handle::Entry, Some(p.price_open));
+    }
+    for o in snap.orders.iter().filter(|o| o.symbol == symbol) {
+        add(o.ticket, Handle::OrderSl, o.sl);
+        add(o.ticket, Handle::OrderTp, o.tp);
+        add(o.ticket, Handle::Order, Some(o.price));
+    }
+    out
+}
+
+/// What dropping `line` at `price` asks for. The other stop keeps its live value.
+pub fn drop_op(snap: &AccountSnapshot, line: &Line, price: f64) -> Result<Op, String> {
+    let ticket = line.ticket;
+    if matches!(
+        line.handle,
+        Handle::Order | Handle::OrderSl | Handle::OrderTp
+    ) {
+        let o = snap.orders.iter().find(|o| o.ticket == ticket);
+        let o = o.ok_or("the order is gone")?;
+        let (mut at, mut sl, mut tp) = (o.price, o.sl, o.tp);
+        match line.handle {
+            Handle::OrderSl => sl = Some(price),
+            Handle::OrderTp => tp = Some(price),
+            _ => at = price,
+        }
+        validate_stops(o.kind.side(), at, sl, tp)?;
+        return Ok(Op::ModifyOrder {
+            ticket,
+            price: at,
+            sl,
+            tp,
+        });
+    }
+    let p = snap.positions.iter().find(|p| p.ticket == ticket);
+    let p = p.ok_or("the position is gone")?;
+    // Compared with the current price, not the entry: a stop may lock in a profit.
+    let losing = match p.side {
+        Side::Buy => price < p.price_current,
+        Side::Sell => price > p.price_current,
+    };
+    let is_sl = match line.handle {
+        Handle::PositionSl => true,
+        Handle::PositionTp => false,
+        _ => losing,
+    };
+    if is_sl != losing || price == p.price_current {
+        return Err(format!(
+            "{} {price} is on the wrong side of the current price {}",
+            if is_sl { "SL" } else { "TP" },
+            p.price_current
+        ));
+    }
+    let (sl, tp) = if is_sl {
+        (Some(price), p.tp)
+    } else {
+        (p.sl, Some(price))
+    };
+    Ok(Op::ModifyPosition { ticket, sl, tp })
+}
+
 pub struct Chart {
     /// The account chosen by the user; None = first live one.
     pub key: Option<AccountKey>,
@@ -48,6 +143,12 @@ pub struct Chart {
     pub scroll: f32,
     pub bar_width: f32,
     pub quick: TicketForm,
+    /// The line being dragged and where it is now.
+    pub drag: Option<(Line, f64)>,
+    /// Price under the last right click.
+    pub menu_price: Option<f64>,
+    /// Why the last dropped line was refused.
+    pub note: Option<String>,
 }
 
 impl Default for Chart {
@@ -70,6 +171,9 @@ impl Default for Chart {
                 lots: "0.01".into(),
                 ..Default::default()
             },
+            drag: None,
+            menu_price: None,
+            note: None,
         }
     }
 }
@@ -80,6 +184,12 @@ impl Chart {
         if self.source != source {
             self.source = source;
             self.scroll = -6.0;
+            // Both belong to the old account and symbol.
+            self.drag = None;
+            self.menu_price = None;
+            self.note = None;
+            self.quick.sl.clear();
+            self.quick.tp.clear();
             self.reload();
         }
     }
@@ -261,6 +371,81 @@ mod tests {
 
     fn contiguous(c: &Chart) -> bool {
         c.bars.windows(2).all(|w| w[1].time - w[0].time == 60)
+    }
+
+    fn snap(side: Side, current: f64) -> AccountSnapshot {
+        AccountSnapshot {
+            positions: vec![fleet_core::model::Position {
+                ticket: 7,
+                symbol: "EURUSD".into(),
+                side,
+                volume: 1.0,
+                price_open: 1.10,
+                price_current: current,
+                sl: None,
+                tp: Some(if side == Side::Buy { 1.2 } else { 1.0 }),
+                profit: 0.0,
+                swap: 0.0,
+                magic: 0,
+                comment: String::new(),
+                time: 0,
+            }],
+            orders: vec![fleet_core::model::PendingOrder {
+                ticket: 9,
+                symbol: "EURUSD".into(),
+                kind: fleet_core::model::PendingKind::BuyLimit,
+                volume: 1.0,
+                price: 1.05,
+                sl: Some(1.04),
+                tp: None,
+                magic: 0,
+                comment: String::new(),
+                time_setup: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn drop(s: &AccountSnapshot, handle: Handle, price: f64) -> Result<Op, String> {
+        let l = lines(s, "EURUSD").into_iter().find(|l| l.handle == handle);
+        drop_op(s, &l.expect("line"), price)
+    }
+
+    #[test]
+    fn dragging_position_lines() {
+        let s = snap(Side::Buy, 1.12);
+        assert!(lines(&s, "GBPUSD").is_empty());
+        let modify = |sl, tp| Ok(Op::ModifyPosition { ticket: 7, sl, tp });
+        assert_eq!(drop(&s, Handle::Entry, 1.09), modify(Some(1.09), Some(1.2)));
+        // Above the entry but below the market: locks in a profit.
+        assert_eq!(drop(&s, Handle::Entry, 1.11), modify(Some(1.11), Some(1.2)));
+        assert_eq!(drop(&s, Handle::Entry, 1.15), modify(None, Some(1.15)));
+        assert_eq!(drop(&s, Handle::PositionTp, 1.3), modify(None, Some(1.3)));
+        assert!(
+            drop(&s, Handle::PositionTp, 1.11).is_err(),
+            "never becomes an SL"
+        );
+        let s = snap(Side::Sell, 1.08);
+        assert_eq!(drop(&s, Handle::Entry, 1.09), modify(Some(1.09), Some(1.0)));
+        assert_eq!(drop(&s, Handle::Entry, 1.02), modify(None, Some(1.02)));
+        let line = lines(&s, "EURUSD").remove(0);
+        assert!(drop_op(&AccountSnapshot::default(), &line, 1.0).is_err());
+    }
+
+    #[test]
+    fn dragging_order_lines() {
+        let s = snap(Side::Buy, 1.12);
+        let modify = |price, sl| {
+            Ok(Op::ModifyOrder {
+                ticket: 9,
+                price,
+                sl: Some(sl),
+                tp: None,
+            })
+        };
+        assert_eq!(drop(&s, Handle::Order, 1.06), modify(1.06, 1.04));
+        assert_eq!(drop(&s, Handle::OrderSl, 1.03), modify(1.05, 1.03));
+        assert!(drop(&s, Handle::Order, 1.03).is_err(), "price below its SL");
     }
 
     #[test]
