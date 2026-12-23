@@ -1,6 +1,5 @@
 //! Top-level egui app: owns the backend, state and config; routes to screens.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -48,8 +47,10 @@ pub struct FleetApp {
     pub show_terminals: bool,
     pub terminals_form: ui::terminals::AddForm,
     pub risk: RiskTracker,
-    /// Last automatic flatten per terminal, until everything it had to close is gone.
-    pub flattens: BTreeMap<AccountKey, FlattenWatch>,
+    /// Automatic flattens, until everything they had to close is gone.
+    pub flattens: Vec<FlattenWatch>,
+    /// Tickets that had their one flatten retry in this session.
+    pub flatten_retried: Vec<(AccountId, u64)>,
     pub confirm: Option<Confirm>,
     pub next_batch: u64,
     /// Running batches and the last finished ones, oldest first.
@@ -85,7 +86,8 @@ impl FleetApp {
             show_terminals: false,
             terminals_form: Default::default(),
             risk: RiskTracker::default(),
-            flattens: BTreeMap::new(),
+            flattens: Vec::new(),
+            flatten_retried: Vec::new(),
             confirm: None,
             next_batch: 0,
             batches: Vec::new(),
@@ -171,7 +173,7 @@ impl FleetApp {
     pub fn remove_terminal(&mut self, key: &str) {
         self.cfg.terminals.retain(|t| t.key != key);
         self.risk.forget(&key.to_string());
-        self.flattens.remove(key);
+        self.flattens.retain(|w| w.key != key);
         if self.detail.as_deref() == Some(key) {
             self.detail = None;
         }
@@ -203,7 +205,11 @@ impl FleetApp {
                     }
                     self.on_event(e, now);
                 }
-                None => break,
+                // Queue empty: the state is current, not a backlog after a stall.
+                None => {
+                    self.follow_flattens(Instant::now());
+                    break;
+                }
             }
         }
     }
@@ -228,7 +234,7 @@ impl FleetApp {
         self.state.apply(e, now);
         if let Some(key) = snapshot_key {
             self.run_risk(&key);
-            self.follow_flatten(&key, now);
+            self.observe_flatten(&key);
         }
     }
 
@@ -334,28 +340,29 @@ impl FleetApp {
                     }
                 });
             });
-            let alerts: Vec<(AccountKey, String)> = self
-                .flattens
-                .iter()
-                .filter_map(|(k, w)| Some((k.clone(), w.alert()?)))
-                .collect();
-            for (key, text) in alerts {
+            let now = Instant::now();
+            let mut dismissed = None;
+            for (n, w) in self.flattens.iter().enumerate() {
+                let Some(text) = w.alert(now) else { continue };
                 egui::Frame::new()
                     .fill(Color32::from_rgb(170, 20, 20))
                     .inner_margin(6)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            let text = format!("{}: {text}", self.state.label(&key));
+                            let text = format!("{}: {text}", self.state.label(&w.key));
                             ui.label(RichText::new(text).strong().color(Color32::WHITE));
                             if ui
                                 .button("Dismiss")
                                 .on_hover_text("Hides this and cancels the retry")
                                 .clicked()
                             {
-                                self.flattens.remove(&key);
+                                dismissed = Some(n);
                             }
                         });
                     });
+            }
+            if let Some(n) = dismissed {
+                self.flattens.remove(n);
             }
             if let Some(b) = self.banner.clone() {
                 ui.horizontal(|ui| {
@@ -663,7 +670,7 @@ mod tests {
         assert!(saved.risk_state[&owner(1).state_key(&key)].is_latched());
     }
 
-    /// Two positions, breach, and one result per flatten op with the given retcodes.
+    /// Two positions, breach with Algo Trading off, one result per flatten op.
     fn failed_flatten(codes: [u32; 2]) -> (FleetApp, Recorder, AccountKey, Instant) {
         let (mut app, rec, key) = setup();
         app.cfg.risk.insert(key.clone(), flatten_rules());
@@ -673,6 +680,8 @@ mod tests {
         assert_eq!(rec.batches().len(), 1);
         let t = Instant::now();
         flatten_results(&mut app, &key, 1, &codes, t);
+        set_algo(&mut app, &key, false);
+        app.observe_flatten(&key);
         (app, rec, key, t)
     }
 
@@ -703,9 +712,16 @@ mod tests {
         }
     }
 
-    fn alert(app: &FleetApp, key: &AccountKey) -> String {
-        let w = app.flattens.get(key);
-        w.and_then(|w| w.alert()).unwrap_or_default()
+    /// A snapshot received at `at`, then the follow-up an idle event queue triggers.
+    fn follow(app: &mut FleetApp, key: &AccountKey, equity: f64, tickets: &[u64], at: Instant) {
+        snapshot(app, key, 1, equity, tickets);
+        app.state.accounts.get_mut(key).unwrap().snapshot_at = Some(at);
+        app.follow_flattens(at);
+    }
+
+    fn alert(app: &FleetApp, at: Instant) -> String {
+        let all: Vec<String> = app.flattens.iter().filter_map(|w| w.alert(at)).collect();
+        all.join("\n")
     }
 
     fn set_algo(app: &mut FleetApp, key: &AccountKey, on: bool) {
@@ -713,39 +729,113 @@ mod tests {
         a.snapshot.as_mut().unwrap().account.trade_expert = on;
     }
 
+    const S2: Duration = Duration::from_secs(2);
+
     #[test]
     fn flatten_refused_by_algo_trading_is_retried_exactly_once() {
         let (mut app, rec, key, t) = failed_flatten([10027, 10009]);
-        assert!(alert(&app, &key).contains("try once more"));
-        let later = t + Duration::from_secs(2);
-        snapshot(&mut app, &key, 1, 94_000.0, &[7]);
-        app.follow_flatten(&key, t);
-        assert_eq!(rec.batches().len(), 1, "too soon after the failure");
-        set_algo(&mut app, &key, false);
-        app.follow_flatten(&key, later);
+        assert!(alert(&app, t).contains("will be tried once more"));
+        app.follow_flattens(t + S2);
         assert_eq!(rec.batches().len(), 1, "Algo Trading still off");
-        set_algo(&mut app, &key, true);
-        app.follow_flatten(&key, later);
-        app.follow_flatten(&key, later);
+        follow(&mut app, &key, 94_000.0, &[7], t);
+        assert_eq!(rec.batches().len(), 1, "too soon after the failure");
+        follow(&mut app, &key, 94_000.0, &[7], t + S2);
+        app.follow_flattens(t + S2);
         let b = rec.batches();
         assert_eq!(b.len(), 2);
         assert_eq!(b[1].len(), 1, "only the refused op");
         assert!(matches!(b[1][0].op, Op::ClosePosition { ticket: 7, .. }));
-        flatten_results(&mut app, &key, 2, &[10027], later);
-        app.follow_flatten(&key, later + Duration::from_secs(60));
+        assert!(alert(&app, t + S2).contains("trying once more now"));
+        flatten_results(&mut app, &key, 2, &[10027], t + S2);
+        set_algo(&mut app, &key, false);
+        app.observe_flatten(&key);
+        follow(&mut app, &key, 94_000.0, &[7], t + S2 * 30);
         assert_eq!(rec.batches().len(), 2, "one retry only");
-        assert!(alert(&app, &key).contains("not be tried again"));
-        snapshot(&mut app, &key, 1, 94_000.0, &[]);
+        assert!(alert(&app, t + S2 * 30).contains("not tried again"));
+        follow(&mut app, &key, 94_000.0, &[], t + S2 * 31);
         assert!(app.flattens.is_empty(), "closed by hand clears the alert");
+    }
+
+    #[test]
+    fn queued_snapshots_never_trigger_the_retry() {
+        let (mut app, rec, key, _) = failed_flatten([10027, 10027]);
+        let old = Instant::now() - S2;
+        app.flattens.clear();
+        app.cfg.risk_state.clear();
+        snapshot(&mut app, &key, 1, 100_000.0, &[7, 8]);
+        snapshot(&mut app, &key, 1, 94_000.0, &[7, 8]);
+        flatten_results(&mut app, &key, 2, &[10027, 10027], old);
+        set_algo(&mut app, &key, false);
+        app.observe_flatten(&key);
+        // Backlog after a stall: on and breached, then recovered.
+        snapshot(&mut app, &key, 1, 94_000.0, &[7, 8]);
+        assert_eq!(
+            rec.batches().len(),
+            2,
+            "nothing is sent while events are queued"
+        );
+        snapshot(&mut app, &key, 1, 99_000.0, &[7, 8]);
+        app.drain_events();
+        assert_eq!(rec.batches().len(), 2, "recovered: no retry");
+        snapshot(&mut app, &key, 1, 94_000.0, &[7, 8]);
+        app.drain_events();
+        assert_eq!(rec.batches().len(), 3, "an empty queue allows it");
+    }
+
+    #[test]
+    fn retry_needs_algo_trading_seen_off() {
+        // 10027 with Algo Trading on: the Python API is disabled. Do not waste the retry.
+        let (mut app, rec, key) = setup();
+        app.cfg.risk.insert(key.clone(), flatten_rules());
+        app.cfg.risk_owner.insert(key.clone(), owner(1));
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        snapshot(&mut app, &key, 1, 94_000.0, &[7]);
+        let t = Instant::now();
+        flatten_results(&mut app, &key, 1, &[10027], t);
+        follow(&mut app, &key, 94_000.0, &[7], t + S2);
+        assert_eq!(rec.batches().len(), 1);
+        assert!(alert(&app, t + S2).contains("Python API"));
+        set_algo(&mut app, &key, false);
+        app.observe_flatten(&key);
+        follow(&mut app, &key, 94_000.0, &[7], t + S2 * 2);
+        assert_eq!(rec.batches().len(), 2);
+    }
+
+    #[test]
+    fn two_terminals_on_one_account_retry_a_ticket_once() {
+        let (mut app, rec, key, t) = failed_flatten([10027, 10027]);
+        let twin = TerminalRef::new(r"C:\MT5\B\terminal64.exe", "B", true);
+        let key2 = twin.key.clone();
+        app.add_terminal(twin);
+        let status = ConnStatus {
+            state: ConnState::Connected,
+            detail: String::new(),
+        };
+        let k = key2.clone();
+        app.on_event(FleetEvent::Status { key: k, status }, Instant::now());
+        app.cfg.risk.insert(key2.clone(), flatten_rules());
+        app.cfg.risk_owner.insert(key2.clone(), owner(1));
+        snapshot(&mut app, &key2, 1, 100_000.0, &[7, 8]);
+        snapshot(&mut app, &key2, 1, 94_000.0, &[7, 8]);
+        flatten_results(&mut app, &key2, 2, &[10027, 10027], t);
+        set_algo(&mut app, &key2, false);
+        app.observe_flatten(&key2);
+        for k in [&key, &key2] {
+            snapshot(&mut app, k, 1, 94_000.0, &[7, 8]);
+            app.state.accounts.get_mut(k).unwrap().snapshot_at = Some(t + S2);
+        }
+        app.follow_flattens(t + S2);
+        app.follow_flattens(t + S2);
+        assert_eq!(rec.batches().len(), 3, "two flattens, one retry");
     }
 
     #[test]
     fn other_flatten_failures_only_alert() {
         // 10031 no connection, 10012 timeout: the order may have reached the server.
         let (mut app, rec, key, t) = failed_flatten([10031, 10012]);
-        app.follow_flatten(&key, t + Duration::from_secs(60));
+        follow(&mut app, &key, 94_000.0, &[7, 8], t + S2);
         assert_eq!(rec.batches().len(), 1);
-        assert!(alert(&app, &key).contains("not be tried again"));
+        assert_eq!(alert(&app, t).matches("not tried again").count(), 2);
         // The red bar is really on screen.
         let ctx = egui::Context::default();
         let mut texts = String::new();
@@ -757,33 +847,118 @@ mod tests {
                 }
             }
         }
-        assert!(texts.contains("AUTO-FLATTEN FAILED") && texts.contains("Dismiss"));
+        assert!(texts.contains("AUTO-FLATTEN INCOMPLETE") && texts.contains("Dismiss"));
     }
 
     #[test]
-    fn flatten_retry_needs_the_same_account_rules_and_breach() {
-        let later = |t: Instant| t + Duration::from_secs(2);
-        let (mut app, rec, key, t) = failed_flatten([10027, 10027]);
-        app.cfg.risk.remove(&key);
-        app.follow_flatten(&key, later(t));
+    fn mixed_failures_stay_visible_during_the_retry() {
+        let (mut app, rec, key, t) = failed_flatten([10012, 10027]);
+        follow(&mut app, &key, 94_000.0, &[7, 8], t + S2);
+        assert_eq!(rec.batches()[1].len(), 1);
+        let text = alert(&app, t + S2);
+        assert!(text.contains("(10012), not tried again"), "{text}");
+        assert!(text.contains("trying once more now"), "{text}");
+    }
+
+    #[test]
+    fn accepted_close_that_stays_open_is_reported() {
+        let (mut app, _rec, key, t) = failed_flatten([10008, 10009]);
+        follow(&mut app, &key, 94_000.0, &[7], t + S2);
+        assert_eq!(alert(&app, t + S2), "", "short grace");
+        assert!(alert(&app, t + S2 * 5).contains("accepted by MT5 but still open"));
+        follow(&mut app, &key, 94_000.0, &[], t + S2 * 5);
+        assert!(app.flattens.is_empty());
+    }
+
+    #[test]
+    fn uncancelled_order_that_fills_keeps_the_alert() {
+        let (mut app, rec, key) = setup();
         app.cfg.risk.insert(key.clone(), flatten_rules());
-        app.follow_flatten(&key, later(t));
-        assert_eq!(rec.batches().len(), 1, "changed rules cancel the retry");
+        app.cfg.risk_owner.insert(key.clone(), owner(1));
+        snapshot(&mut app, &key, 1, 100_000.0, &[]);
+        let base = app.state.accounts[&key].snapshot.clone().unwrap();
+        let mut breached = base.clone();
+        breached.account.equity = 94_000.0;
+        breached.orders.push(fleet_core::model::PendingOrder {
+            ticket: 9,
+            symbol: "EURUSD".into(),
+            kind: fleet_core::model::PendingKind::BuyLimit,
+            volume: 1.0,
+            price: 1.0,
+            sl: None,
+            tp: None,
+            magic: 0,
+            comment: String::new(),
+            time_setup: 0,
+        });
+        let k = key.clone();
+        let e = FleetEvent::Snapshot {
+            key: k,
+            snapshot: breached,
+        };
+        app.on_event(e, Instant::now());
+        let t = Instant::now();
+        flatten_results(&mut app, &key, 1, &[10027], t);
+        set_algo(&mut app, &key, false);
+        app.observe_flatten(&key);
+        follow(&mut app, &key, 94_000.0, &[9], t + S2);
+        assert_eq!(
+            rec.batches().len(),
+            1,
+            "a cancel is not turned into a close"
+        );
+        assert!(alert(&app, t + S2).contains("may have filled"));
+        follow(&mut app, &key, 94_000.0, &[], t + S2 * 2);
+        assert!(app.flattens.is_empty());
+    }
+
+    #[test]
+    fn another_account_breaching_keeps_the_first_alert() {
+        let (mut app, rec, key, t) = failed_flatten([10012, 10012]);
+        app.cfg.risk_owner.insert(key.clone(), owner(2));
+        snapshot(&mut app, &key, 2, 100_000.0, &[20]);
+        snapshot(&mut app, &key, 2, 94_000.0, &[20]);
+        assert_eq!(rec.batches().len(), 2);
+        app.follow_flattens(t + S2);
+        assert_eq!(app.flattens.len(), 2);
+        assert!(alert(&app, t + S2).contains("#7"));
+    }
+
+    #[test]
+    fn flatten_retry_needs_the_same_account_rules_day_and_breach() {
+        // Any changed rule cancels the retry for good.
+        let (mut app, rec, key, t) = failed_flatten([10027, 10027]);
+        let tighter = RiskRules {
+            daily_loss: Some(Limit::Percent(4.0)),
+            ..flatten_rules()
+        };
+        app.cfg.risk.insert(key.clone(), tighter);
+        follow(&mut app, &key, 94_000.0, &[7, 8], t + S2);
+        app.cfg.risk.insert(key.clone(), flatten_rules());
+        follow(&mut app, &key, 94_000.0, &[7, 8], t + S2);
+        assert_eq!(rec.batches().len(), 1);
 
         let (mut app, rec, key, t) = failed_flatten([10027, 10027]);
         snapshot(&mut app, &key, 2, 94_000.0, &[7, 8]);
-        app.follow_flatten(&key, later(t));
-        snapshot(&mut app, &key, 1, 94_000.0, &[7, 8]);
-        app.follow_flatten(&key, later(t));
-        assert_eq!(rec.batches().len(), 1, "account switch cancels the retry");
-        assert!(!alert(&app, &key).is_empty());
+        follow(&mut app, &key, 94_000.0, &[7, 8], t + S2);
+        assert_eq!(rec.batches().len(), 1, "account switch");
+        assert!(!alert(&app, t + S2).is_empty());
+
+        // The server clock stands still, ours moved on by a day.
+        let (mut app, rec, key, t) = failed_flatten([10027, 10027]);
+        follow(
+            &mut app,
+            &key,
+            94_000.0,
+            &[7, 8],
+            t + Duration::from_secs(86_400),
+        );
+        assert_eq!(rec.batches().len(), 1, "another server day");
 
         let (mut app, rec, key, t) = failed_flatten([10027, 10027]);
-        snapshot(&mut app, &key, 1, 99_000.0, &[7, 8]);
-        app.follow_flatten(&key, later(t));
+        follow(&mut app, &key, 99_000.0, &[7, 8], t + S2);
         assert_eq!(rec.batches().len(), 1, "not in breach now");
-        snapshot(&mut app, &key, 1, 94_000.0, &[7, 8]);
-        app.follow_flatten(&key, later(t));
+        follow(&mut app, &key, 94_000.0, &[7, 8], t + S2);
         assert_eq!(rec.batches().len(), 2);
     }
 

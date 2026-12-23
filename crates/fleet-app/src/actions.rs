@@ -509,7 +509,7 @@ impl FleetApp {
     }
 }
 
-pub fn ticket_exists(s: &fleet_core::model::AccountSnapshot, op: &Op) -> bool {
+fn ticket_exists(s: &fleet_core::model::AccountSnapshot, op: &Op) -> bool {
     match op {
         Op::ClosePosition { ticket, .. } | Op::ModifyPosition { ticket, .. } => {
             s.positions.iter().any(|p| p.ticket == *ticket)

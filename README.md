@@ -4,7 +4,7 @@ Manage several MetaTrader 5 accounts from one native Rust desktop app. See every
 drawdown and positions at a glance. Send one order to many accounts with per-account sizing. Run bulk actions
 (flatten, close side, stop to breakeven). Enforce prop-style risk limits.
 
-> **Status: v0.1, feature complete but not yet tested against a live MT5 terminal.** Use demo accounts only.
+> **Status: v0.1, tested live only on two MetaQuotes demo accounts.** Use demo accounts first.
 > This software can place real orders. You are responsible for every order and for following your broker's or
 > prop firm's rules.
 
@@ -47,7 +47,7 @@ To look around without MT5, run `mt5-fleet.exe --mock` (simulated accounts, noth
 - Risk rules only work while mt5-fleet is running and the terminal is connected. They do not replace a stop loss.
 - Automatic flatten is attempted **once** per breach. If something stays open, a red bar names it and the reason:
   close it yourself. Only when the terminal refused because Algo Trading was off does mt5-fleet try once more, after
-  you turn it on again. The red bar and that retry are lost if you restart mt5-fleet.
+  you turn it on again on the same day, with the same rules and the account still in breach. The red bar and that retry are lost if you restart mt5-fleet.
 - Market orders use the price at execution. The app re-checks price and risk when you press Send, but the allowed
   slippage is applied to the quote the terminal has a moment later, so a fast market can fill worse than shown.
 - "State unknown" means an order may or may not have reached the terminal. Check the terminal before sending again.

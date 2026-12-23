@@ -47,6 +47,19 @@ fn counts(app: &FleetApp, keys: &[AccountKey], positions: usize, orders: usize) 
     })
 }
 
+/// Checked right before every send and before rules are saved, without reading new
+/// events in between, so nothing can bind to an account that logged in meanwhile.
+fn demo_only(app: &FleetApp, keys: &[AccountKey]) -> Res {
+    let ok = keys
+        .iter()
+        .all(|k| snap(app, k).is_some_and(|s| s.account.server == SERVER));
+    if ok {
+        Ok(())
+    } else {
+        Err("a terminal left the demo server; stopping".into())
+    }
+}
+
 /// Waits for a batch and requires `ops` successful results.
 fn finish(app: &mut FleetApp, batch: u64, ops: usize) -> Res {
     wait(app, 30, "batch results", |a| {
@@ -87,6 +100,8 @@ fn confirm_and_send(app: &mut FleetApp, title: &str, source: ConfirmSource, ops:
     .map_err(|e| format!("{e}; rows {:?}", row_texts(app)))?;
     let before = app.next_batch;
     for _ in 0..40 {
+        let all: Vec<AccountKey> = app.state.accounts.keys().cloned().collect();
+        demo_only(app, &all)?;
         app.send_confirmed();
         if app.next_batch != before {
             return finish(app, app.next_batch, ops);
@@ -130,7 +145,8 @@ fn bulk(action: BulkAction, keys: &[AccountKey]) -> ConfirmSource {
 }
 
 /// Saves a one cent daily loss limit with auto-flatten for every account.
-fn arm(app: &mut FleetApp, keys: &[AccountKey]) {
+fn arm(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
+    demo_only(app, keys)?;
     for k in keys {
         let s = snap(app, k).unwrap();
         let rules = RiskRules {
@@ -143,6 +159,7 @@ fn arm(app: &mut FleetApp, keys: &[AccountKey]) {
         app.cfg.risk_owner.insert(k.clone(), id);
         app.refresh_risk(k);
     }
+    Ok(())
 }
 
 fn scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
@@ -166,7 +183,7 @@ fn scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     order(app, keys, EntryChoice::Limit, &limit)?;
     wait(app, 10, "pending orders", |a| counts(a, keys, 0, 1))?;
     app.cfg.risk_state.clear();
-    arm(app, keys);
+    arm(app, keys)?;
     let manual = app.next_batch + 1;
     order(app, keys, EntryChoice::Market, "")?;
     wait(app, 30, "auto-flatten", |a| {
@@ -241,12 +258,16 @@ fn algo_off_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     // The spread is already lost, so these rules are breached at once.
     app.cfg.risk_state.clear();
     let first = app.next_batch + 1;
-    arm(app, keys);
+    arm(app, keys)?;
     wait(app, 20, "flatten results", |a| !a.busy())?;
     wait(app, 10, "alert", |a| {
-        a.flattens.get(off).is_some_and(|w| w.alert().is_some())
+        a.flattens
+            .iter()
+            .any(|w| w.key == *off && w.alert(Instant::now()).is_some())
     })?;
-    println!("alert: {}", app.flattens[off].alert().unwrap_or_default());
+    for text in app.flattens.iter().filter_map(|w| w.alert(Instant::now())) {
+        println!("alert: {text}");
+    }
     wait(app, 10, "other accounts flat", |a| {
         counts(a, &keys[1..], 0, 0)
     })?;
@@ -342,7 +363,15 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
                     + s.orders.iter().filter(|o| o.magic == MAGIC).count()
             })
             .sum();
-        if ours > 0 {
+        // A failed op is not sent again here either, only refusals by the terminal itself.
+        let clean = app
+            .state
+            .results
+            .iter()
+            .all(|r| matches!(&r.result, Ok(t) if t.is_success() || t.retcode == 10027));
+        if ours > 0 && !clean {
+            println!("{ours} test position(s)/order(s) left open: close them in MT5");
+        } else if ours > 0 {
             let r = confirm_and_send(&mut app, "cleanup", bulk(BulkAction::Flatten, &keys), ours);
             println!("cleanup: {r:?}");
         }
