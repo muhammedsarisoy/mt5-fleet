@@ -29,6 +29,10 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · wire format: [docs/PROT
 - **Dashboard**: all accounts live, with totals per currency, daily-loss and drawdown bars, and stale/disconnect detection.
 - **Broadcast orders**: market, limit or stop to selected accounts. Lot modes: fixed, equity-proportional, risk-% of
   equity. Broker symbol suffixes are mapped automatically (`EURUSD` → `EURUSD.r`).
+- **Charts**: up to four side by side, each with its own account, symbol and timeframe. Drag SL, TP and pending orders;
+  a drag changes only the account that chart shows. Buy, sell and right-click orders go to all selected accounts, or
+  only to the chart's account if you choose that next to the order buttons. **Chart per account** opens one for each
+  connected account. The layout is saved.
 - **Bulk actions**: close all / buys / sells, cancel pending, flatten, SL to breakeven, filtered by symbol or magic.
 - **Risk rules per account**: daily loss and max drawdown (static or trailing), max risk per trade, required SL.
   On breach: warn, block new orders, or (opt-in) flatten.

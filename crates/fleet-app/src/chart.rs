@@ -8,6 +8,7 @@ use fleet_core::model::{AccountKey, AccountSnapshot, Bar, Rates, Side, Timeframe
 use fleet_core::plan::validate_stops;
 use fleet_core::protocol::Op;
 
+use crate::config::ChartPrefs;
 use crate::orders::TicketForm;
 use crate::risk_loop::AccountId;
 
@@ -21,6 +22,8 @@ const GIVE_UP: Duration = Duration::from_secs(5);
 /// Pause after a failed request.
 const RETRY_AFTER: Duration = Duration::from_secs(3);
 const MAX_BARS: usize = 20_000;
+/// Most charts side by side.
+pub const MAX_CHARTS: usize = 4;
 
 /// What the bars belong to. Any change drops them.
 #[derive(Debug, Clone, PartialEq)]
@@ -130,6 +133,8 @@ pub struct Chart {
     pub symbol: String,
     pub symbol_filter: String,
     pub timeframe: Timeframe,
+    /// Orders go to this chart's account only, not to the selected accounts.
+    pub only_this: bool,
     pub source: Option<Source>,
     pub bars: Vec<Bar>,
     /// There may be older bars than the first one.
@@ -149,6 +154,9 @@ pub struct Chart {
     pub menu_price: Option<f64>,
     /// Why the last dropped line was refused.
     pub note: Option<String>,
+    /// Buttons pressed in this frame, handled after all charts are drawn.
+    pub add: bool,
+    pub close: bool,
 }
 
 impl Default for Chart {
@@ -158,6 +166,7 @@ impl Default for Chart {
             symbol: "EURUSD".into(),
             symbol_filter: String::new(),
             timeframe: Timeframe::M15,
+            only_this: false,
             source: None,
             bars: Vec::new(),
             more: true,
@@ -174,11 +183,43 @@ impl Default for Chart {
             drag: None,
             menu_price: None,
             note: None,
+            add: false,
+            close: false,
         }
     }
 }
 
 impl Chart {
+    /// A new chart next to this one: same market, own view and order fields.
+    pub fn another(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            symbol: self.symbol.clone(),
+            timeframe: self.timeframe,
+            only_this: self.only_this,
+            ..Default::default()
+        }
+    }
+
+    pub fn from_prefs(p: &ChartPrefs) -> Self {
+        Self {
+            key: p.key.clone(),
+            symbol: p.symbol.clone(),
+            timeframe: p.timeframe,
+            only_this: p.only_this,
+            ..Default::default()
+        }
+    }
+
+    pub fn prefs(&self) -> ChartPrefs {
+        ChartPrefs {
+            key: self.key.clone(),
+            symbol: self.symbol.clone(),
+            timeframe: self.timeframe,
+            only_this: self.only_this,
+        }
+    }
+
     /// Switches to `source`, or to nothing while no live account is there.
     pub fn show(&mut self, source: Option<Source>) {
         if self.source != source {
@@ -237,7 +278,7 @@ impl Chart {
         self.pending.is_some() && self.source.as_ref().is_some_and(|s| s.key == *key)
     }
 
-    pub fn on_rates(&mut self, key: &AccountKey, rates: Rates, now: Instant) {
+    pub fn on_rates(&mut self, key: &AccountKey, rates: &Rates, now: Instant) {
         let Some(s) = &self.source else { return };
         // An answer to a request from before the last switch.
         let wanted = self.pending.map(|(start, _)| start);
@@ -280,9 +321,18 @@ impl Chart {
         }
     }
 
-    pub fn on_failed(&mut self, key: &AccountKey, message: String, now: Instant) {
-        if self.is_mine(key) {
-            self.fail(message, now);
+    pub fn on_failed(
+        &mut self,
+        key: &AccountKey,
+        symbol: &str,
+        timeframe: Timeframe,
+        message: &str,
+        now: Instant,
+    ) {
+        let s = self.source.as_ref();
+        let asked = s.is_some_and(|s| s.symbol == symbol && s.timeframe == timeframe);
+        if asked && self.is_mine(key) {
+            self.fail(message.into(), now);
         }
     }
 
@@ -350,7 +400,7 @@ mod tests {
             start,
             bars: range.map(|n| bar(n, close)).collect(),
         };
-        c.on_rates(&"k".into(), rates, now);
+        c.on_rates(&"k".into(), &rates, now);
     }
 
     fn start_count(c: Option<FleetCommand>) -> Option<(u32, u32)> {
@@ -502,9 +552,12 @@ mod tests {
         let mut c = Chart::default();
         c.show(Some(source("EURUSD")));
         c.next_request(false, t);
-        c.on_failed(&"other".into(), "x".into(), t);
+        // Other accounts, and other charts of the same account.
+        c.on_failed(&"other".into(), "EURUSD", Timeframe::M1, "x", t);
+        c.on_failed(&"k".into(), "GBPUSD", Timeframe::M1, "x", t);
+        c.on_failed(&"k".into(), "EURUSD", Timeframe::H1, "x", t);
         assert!(c.error.is_none());
-        c.on_failed(&"k".into(), "x".into(), t);
+        c.on_failed(&"k".into(), "EURUSD", Timeframe::M1, "x", t);
         assert!(c.error.is_some() && c.next_request(true, t).is_none());
         assert!(c.next_request(false, t + RETRY_AFTER).is_some());
         assert!(c.next_request(false, t + RETRY_AFTER * 2).is_none());

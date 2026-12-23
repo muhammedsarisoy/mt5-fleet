@@ -5,7 +5,7 @@ use eframe::egui::{self, CursorIcon, Key, PointerButton::Primary, Pos2};
 use fleet_core::backend::ExecOp;
 use fleet_core::model::{Side, SymbolSpec};
 
-use super::chart::{order, quote, View};
+use super::chart::{order, quote, target_text, targets, View};
 use crate::actions::ConfirmSource;
 use crate::app::FleetApp;
 use crate::chart::{drop_op, lines, Line};
@@ -31,18 +31,18 @@ fn round_price(price: f64, spec: &SymbolSpec) -> f64 {
 }
 
 /// The price at a height, if the symbol is loaded.
-fn price_at(app: &FleetApp, v: &View, y: f32) -> Option<f64> {
-    let s = app.chart.source.as_ref()?;
+fn price_at(app: &FleetApp, i: usize, v: &View, y: f32) -> Option<f64> {
+    let s = app.charts[i].source.as_ref()?;
     let spec = app.state.accounts.get(&s.key)?.specs.get(&s.symbol)?;
     let y = y.clamp(v.plot.top(), v.plot.bottom());
     Some(round_price(v.price(y), spec)).filter(|p| *p > 0.0)
 }
 
-fn line_at(app: &FleetApp, v: &View, at: Pos2) -> Option<Line> {
+fn line_at(app: &FleetApp, i: usize, v: &View, at: Pos2) -> Option<Line> {
     if !v.plot.contains(at) || app.busy() || app.confirm.is_some() {
         return None;
     }
-    let s = app.chart.source.as_ref()?;
+    let s = app.charts[i].source.as_ref()?;
     let snap = app.state.accounts.get(&s.key)?.snapshot.as_ref()?;
     let distance = |l: &Line| (v.y(l.price) - at.y).abs();
     lines(snap, &s.symbol)
@@ -52,8 +52,8 @@ fn line_at(app: &FleetApp, v: &View, at: Pos2) -> Option<Line> {
 }
 
 /// Opens the confirm dialog for a line dropped at a price. Only the chart's account.
-pub fn drop_line(app: &mut FleetApp, line: &Line, price: f64) {
-    let Some(s) = app.chart.source.clone() else {
+pub fn drop_line(app: &mut FleetApp, i: usize, line: &Line, price: f64) {
+    let Some(s) = app.charts[i].source.clone() else {
         return;
     };
     let account = app.state.accounts.get(&s.key);
@@ -72,7 +72,7 @@ pub fn drop_line(app: &mut FleetApp, line: &Line, price: f64) {
             app.open_confirm(title, ConfirmSource::Ops(vec![op]));
         }
         Err(e) => {
-            app.chart.note = Some(e.clone());
+            app.charts[i].note = Some(e.clone());
             app.state
                 .push_log(Some(&s.key), format!("chart: {e}"), true);
         }
@@ -80,42 +80,52 @@ pub fn drop_line(app: &mut FleetApp, line: &Line, price: f64) {
 }
 
 /// Dragging lines. True while a line is held, so the chart does not scroll too.
-pub(super) fn drag_line(ui: &egui::Ui, app: &mut FleetApp, r: &egui::Response, v: &View) -> bool {
-    if app.chart.drag.is_none() {
-        if r.hover_pos().is_some_and(|p| line_at(app, v, p).is_some()) {
+pub(super) fn drag_line(
+    ui: &egui::Ui,
+    app: &mut FleetApp,
+    i: usize,
+    r: &egui::Response,
+    v: &View,
+) -> bool {
+    if app.charts[i].drag.is_none() {
+        if r.hover_pos()
+            .is_some_and(|p| line_at(app, i, v, p).is_some())
+        {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
         }
         if r.drag_started_by(Primary) {
-            app.chart.note = None;
-            let from = ui.input(|i| i.pointer.press_origin());
-            let line = from.and_then(|p| line_at(app, v, p));
-            app.chart.drag = line.map(|l| (l.clone(), l.price));
+            app.charts[i].note = None;
+            let from = ui.input(|input| input.pointer.press_origin());
+            let line = from.and_then(|p| line_at(app, i, v, p));
+            app.charts[i].drag = line.map(|l| (l.clone(), l.price));
         }
     }
-    let Some((line, _)) = app.chart.drag.clone() else {
+    let Some((line, _)) = app.charts[i].drag.clone() else {
         return false;
     };
     ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-    let price = r.interact_pointer_pos().and_then(|p| price_at(app, v, p.y));
-    if let (Some(p), Some(d)) = (price, &mut app.chart.drag) {
+    let price = r
+        .interact_pointer_pos()
+        .and_then(|p| price_at(app, i, v, p.y));
+    if let (Some(p), Some(d)) = (price, &mut app.charts[i].drag) {
         d.1 = p;
     }
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        app.chart.drag = None;
+    if ui.input(|input| input.key_pressed(Key::Escape)) {
+        app.charts[i].drag = None;
     } else if r.drag_stopped_by(Primary) {
-        let at = app.chart.drag.take().map(|d| d.1);
+        let at = app.charts[i].drag.take().map(|d| d.1);
         if let Some(price) = at.filter(|p| *p != line.price) {
-            drop_line(app, &line, price);
+            drop_line(app, i, &line, price);
         }
     } else if !r.dragged_by(Primary) {
-        app.chart.drag = None;
+        app.charts[i].drag = None;
     }
     true
 }
 
 /// Pending orders that make sense at a price, or none at the market or without a quote.
-fn choices(app: &FleetApp, price: f64) -> Option<[(Side, EntryChoice); 2]> {
-    let (bid, ask, _) = quote(app)?;
+fn choices(app: &FleetApp, i: usize, price: f64) -> Option<[(Side, EntryChoice); 2]> {
+    let (bid, ask, _) = quote(app, i)?;
     if price < bid {
         Some([
             (Side::Buy, EntryChoice::Limit),
@@ -132,32 +142,28 @@ fn choices(app: &FleetApp, price: f64) -> Option<[(Side, EntryChoice); 2]> {
 }
 
 /// Right click: pending orders at that price, and stops for the next order.
-pub(super) fn menu(app: &mut FleetApp, r: &egui::Response, v: &View) {
+pub(super) fn menu(app: &mut FleetApp, i: usize, r: &egui::Response, v: &View) {
     if r.secondary_clicked() {
         let at = r.interact_pointer_pos().filter(|p| v.plot.contains(*p));
-        app.chart.menu_price = at.and_then(|p| price_at(app, v, p.y));
+        app.charts[i].menu_price = at.and_then(|p| price_at(app, i, v, p.y));
     }
-    let Some(price) = app.chart.menu_price else {
+    let Some(price) = app.charts[i].menu_price else {
         return;
     };
     r.context_menu(|ui| {
-        let targets = app.state.selected_keys().len();
+        let targets = targets(app, i).len();
         let ready = targets > 0 && !app.busy() && app.confirm.is_none();
         ui.strong(price.to_string());
-        match choices(app, price) {
+        match choices(app, i, price) {
             Some(list) => {
                 for (side, entry) in list {
-                    let text = format!("{side:?} {entry:?}, {} lots", app.chart.quick.lots);
+                    let text = format!("{side:?} {entry:?}, {} lots", app.charts[i].quick.lots);
                     if ui.add_enabled(ready, egui::Button::new(text)).clicked() {
-                        order(app, side, Some((entry, price)));
+                        order(app, i, side, Some((entry, price)));
                         ui.close_menu();
                     }
                 }
-                ui.label(if targets == 0 {
-                    "Select accounts in the list below first.".to_string()
-                } else {
-                    format!("to {targets} selected account(s)")
-                });
+                ui.label(target_text(app, i));
             }
             None => {
                 ui.label("No pending order here: at the market, or no fresh quote.");
@@ -165,11 +171,11 @@ pub(super) fn menu(app: &mut FleetApp, r: &egui::Response, v: &View) {
         }
         ui.separator();
         if ui.button("Use as SL of the next order").clicked() {
-            app.chart.quick.sl = price.to_string();
+            app.charts[i].quick.sl = price.to_string();
             ui.close_menu();
         }
         if ui.button("Use as TP of the next order").clicked() {
-            app.chart.quick.tp = price.to_string();
+            app.charts[i].quick.tp = price.to_string();
             ui.close_menu();
         }
     });

@@ -267,6 +267,8 @@ impl Sim {
                     None => FleetEvent::RatesFailed {
                         key,
                         message: format!("unknown symbol {symbol}"),
+                        symbol,
+                        timeframe,
                     },
                 };
                 self.emit(e);

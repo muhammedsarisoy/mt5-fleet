@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use fleet_core::model::{AccountKey, TerminalRef};
+use fleet_core::model::{AccountKey, TerminalRef, Timeframe};
 use fleet_core::risk::RiskRules;
 
 use crate::risk_loop::{AccountId, RiskStateEntry};
@@ -55,6 +55,17 @@ pub struct UiPrefs {
     pub show_log: bool,
     /// Hide the MT5 windows of connected terminals.
     pub hide_mt5: bool,
+    /// Open charts, in screen order.
+    pub charts: Vec<ChartPrefs>,
+}
+
+/// What a chart shows and where its orders go. Lots and stops are never saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartPrefs {
+    pub key: Option<AccountKey>,
+    pub symbol: String,
+    pub timeframe: Timeframe,
+    pub only_this: bool,
 }
 
 impl Default for UiPrefs {
@@ -63,6 +74,7 @@ impl Default for UiPrefs {
             dark: true,
             show_log: false,
             hide_mt5: true,
+            charts: Vec::new(),
         }
     }
 }
@@ -153,6 +165,12 @@ mod tests {
         );
         cfg.terminals.push(t);
         cfg.magic = 77;
+        cfg.ui.charts.push(ChartPrefs {
+            key: Some("k".into()),
+            symbol: "EURUSD".into(),
+            timeframe: Timeframe::H4,
+            only_this: true,
+        });
         save(&p, &cfg).unwrap();
         assert!(!p.with_extension("json.tmp").exists());
         assert_eq!(load(&p), (cfg, None));

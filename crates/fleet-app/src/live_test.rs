@@ -321,7 +321,7 @@ fn algo_off_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
 /// Sends what a chart action put into the confirm dialog.
 fn send_chart_dialog(app: &mut FleetApp, title: &str, ops: usize) -> Res {
     let c = app.confirm.take();
-    let c = c.ok_or(format!("{title}: no dialog: {:?}", app.chart.note))?;
+    let c = c.ok_or(format!("{title}: no dialog: {:?}", app.charts[0].note))?;
     confirm_and_send(app, title, c.source, ops)
 }
 
@@ -336,21 +336,22 @@ fn chart_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     })?;
     let key = &keys[0];
     let account = app.account_id(key).ok_or("no account")?;
-    app.chart.show(Some(Source {
+    let timeframe = app.charts[0].timeframe;
+    app.charts[0].show(Some(Source {
         key: key.clone(),
         account,
         symbol: "EURUSD".into(),
-        timeframe: app.chart.timeframe,
+        timeframe,
     }));
-    let cmd = app.chart.next_request(false, Instant::now());
+    let cmd = app.charts[0].next_request(false, Instant::now());
     app.backend.send(cmd.ok_or("no history request")?);
-    wait(app, 20, "price history", |a| a.chart.bars.len() > 100)?;
-    println!("{} bars", app.chart.bars.len());
+    wait(app, 20, "price history", |a| a.charts[0].bars.len() > 100)?;
+    println!("{} bars", app.charts[0].bars.len());
 
     for k in keys {
         app.state.accounts.get_mut(k).unwrap().selected = true;
     }
-    chart::order(app, fleet_core::model::Side::Buy, None);
+    chart::order(app, 0, fleet_core::model::Side::Buy, None);
     send_chart_dialog(app, "chart buy", keys.len())?;
     wait(app, 10, "positions open", |a| counts(a, keys, 1, 0))?;
 
@@ -358,7 +359,7 @@ fn chart_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     let drag = |app: &mut FleetApp, handle: Handle, price: f64| -> Res {
         let s = snap(app, key).ok_or("no snapshot")?;
         let line = lines(s, "EURUSD").into_iter().find(|l| l.handle == handle);
-        chart_tools::drop_line(app, &line.ok_or("no line")?, price);
+        chart_tools::drop_line(app, 0, &line.ok_or("no line")?, price);
         send_chart_dialog(app, &format!("drag {handle:?}"), 1)
     };
     let now = snap(app, key).unwrap().positions[0].price_current;
@@ -382,7 +383,7 @@ fn chart_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
 
     let limit = round(now - 0.01);
     let pending = Some((EntryChoice::Limit, limit));
-    chart::order(app, fleet_core::model::Side::Buy, pending);
+    chart::order(app, 0, fleet_core::model::Side::Buy, pending);
     send_chart_dialog(app, "right-click buy limit", keys.len())?;
     wait(app, 10, "pending orders", |a| counts(a, keys, 1, 1))?;
     let lower = round(now - 0.011);

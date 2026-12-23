@@ -1,6 +1,6 @@
 //! Top-level egui app: owns the backend, state and config; routes to screens.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use fleet_core::backend::{ConnState, FleetBackend, FleetCommand, FleetEvent};
 use fleet_core::model::{AccountKey, TerminalRef};
 
 use crate::actions::Confirm;
-use crate::chart::Chart;
+use crate::chart::{Chart, MAX_CHARTS};
 use crate::config::{self, AppConfig};
 use crate::flatten_watch::FlattenWatch;
 use crate::orders::TicketForm;
@@ -49,7 +49,8 @@ pub struct FleetApp {
     pub banner: Option<String>,
     pub show_terminals: bool,
     pub terminals_form: ui::terminals::AddForm,
-    pub chart: Chart,
+    /// Charts side by side, never empty.
+    pub charts: Vec<Chart>,
     /// Terminals whose MT5 window the user asked to see.
     pub mt5_shown: BTreeSet<AccountKey>,
     /// Terminals whose window we hid; shown again when the app closes.
@@ -67,7 +68,7 @@ pub struct FleetApp {
     pub batches: Vec<Batch>,
     pub show_results: bool,
     pub last_md_request: Option<Instant>,
-    pub last_symbols_request: Option<Instant>,
+    pub last_symbols_request: BTreeMap<AccountKey, Instant>,
     pub ticket: TicketForm,
     pub show_ticket: bool,
     pub show_risk: bool,
@@ -85,6 +86,11 @@ impl FleetApp {
         cfg_path: Option<PathBuf>,
         banner: Option<String>,
     ) -> Self {
+        let saved = cfg.ui.charts.iter().take(MAX_CHARTS);
+        let mut charts: Vec<Chart> = saved.map(Chart::from_prefs).collect();
+        if charts.is_empty() {
+            charts.push(Chart::default());
+        }
         let mut app = Self {
             mode,
             backend,
@@ -95,7 +101,7 @@ impl FleetApp {
             banner,
             show_terminals: false,
             terminals_form: Default::default(),
-            chart: Chart::default(),
+            charts,
             mt5_shown: BTreeSet::new(),
             mt5_hidden: BTreeSet::new(),
             hide_checked: None,
@@ -108,7 +114,7 @@ impl FleetApp {
             batches: Vec::new(),
             show_results: false,
             last_md_request: None,
-            last_symbols_request: None,
+            last_symbols_request: BTreeMap::new(),
             ticket: TicketForm::default(),
             show_ticket: false,
             show_risk: false,
@@ -148,6 +154,51 @@ impl FleetApp {
     /// Mark config changed; it is saved ~1 s later (debounced).
     pub fn touch_config(&mut self) {
         self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Remembers the open charts for the next start.
+    fn keep_charts(&mut self) {
+        if !self
+            .charts
+            .iter()
+            .map(Chart::prefs)
+            .eq(self.cfg.ui.charts.iter().cloned())
+        {
+            self.cfg.ui.charts = self.charts.iter().map(Chart::prefs).collect();
+            self.touch_config();
+        }
+    }
+
+    /// One chart for each live account, on the market of the first chart. A chart that
+    /// already shows an account stays as it is.
+    pub fn chart_per_account(&mut self) {
+        let now = Instant::now();
+        let live = self.state.accounts.iter().filter(|(_, a)| a.is_live(now));
+        let mut keys: Vec<AccountKey> = live.map(|(k, _)| k.clone()).collect();
+        if keys.is_empty() {
+            return;
+        }
+        if keys.len() > MAX_CHARTS {
+            let text = format!(
+                "charts: showing {MAX_CHARTS} of {} connected accounts",
+                keys.len()
+            );
+            self.state.push_log(None, text, false);
+            keys.truncate(MAX_CHARTS);
+        }
+        let mut old = std::mem::take(&mut self.charts);
+        let model = old[0].another();
+        for key in keys {
+            let shown = old.iter().position(|c| c.key.as_ref() == Some(&key));
+            self.charts.push(match shown {
+                Some(n) => old.remove(n),
+                None => {
+                    let mut c = model.another();
+                    c.key = Some(key);
+                    c
+                }
+            });
+        }
     }
 
     fn save_if_due(&mut self, force: bool) {
@@ -288,8 +339,21 @@ impl FleetApp {
             }
         }
         match e {
-            FleetEvent::Rates { key, rates } => self.chart.on_rates(&key, rates, now),
-            FleetEvent::RatesFailed { key, message } => self.chart.on_failed(&key, message, now),
+            FleetEvent::Rates { key, rates } => {
+                for c in &mut self.charts {
+                    c.on_rates(&key, &rates, now);
+                }
+            }
+            FleetEvent::RatesFailed {
+                key,
+                symbol,
+                timeframe,
+                message,
+            } => {
+                for c in &mut self.charts {
+                    c.on_failed(&key, &symbol, timeframe, &message, now);
+                }
+            }
             e => self.state.apply(e, now),
         }
         if let Some(key) = snapshot_key {
@@ -379,6 +443,15 @@ impl FleetApp {
                     }
                     if ui.button("Risk…").clicked() {
                         self.show_risk = !self.show_risk;
+                    }
+                    let charts = ui
+                        .add_enabled(
+                            self.state.connected_count() > 0,
+                            egui::Button::new("Chart per account"),
+                        )
+                        .on_hover_text("Replaces the charts with one for each connected account.");
+                    if charts.clicked() {
+                        self.chart_per_account();
                     }
                     if ui.button("Results").clicked() {
                         self.show_results = !self.show_results;
@@ -496,6 +569,7 @@ impl FleetApp {
             ui::confirm::show(ctx, self);
         }
         self.central(ctx);
+        self.keep_charts();
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
@@ -1172,7 +1246,7 @@ mod tests {
         });
         let rates = fleet_core::model::Rates {
             symbol: "EURUSD".into(),
-            timeframe: app.chart.timeframe,
+            timeframe: app.charts[0].timeframe,
             start: 0,
             bars: bars.collect(),
         };
@@ -1185,7 +1259,7 @@ mod tests {
         );
         assert!(text.contains("SELL  1.09990") && text.contains("BUY  1.10000"));
 
-        ui::chart::order(&mut app, Side::Sell, None);
+        ui::chart::order(&mut app, 0, Side::Sell, None);
         assert!(
             rec.batches().is_empty(),
             "nothing is sent without the dialog"
@@ -1199,7 +1273,7 @@ mod tests {
         // A right-click order at a price, then a dragged entry line.
         app.batches.clear();
         let pending = Some((crate::orders::EntryChoice::Limit, 1.095));
-        ui::chart::order(&mut app, Side::Buy, pending);
+        ui::chart::order(&mut app, 0, Side::Buy, pending);
         app.send_confirmed();
         assert!(matches!(
             &rec.batches()[1][0].op,
@@ -1209,7 +1283,7 @@ mod tests {
         app.batches.clear();
         let snap = app.state.accounts[&key].snapshot.clone().unwrap();
         let line = crate::chart::lines(&snap, "EURUSD").remove(0);
-        ui::chart_tools::drop_line(&mut app, &line, 1.2);
+        ui::chart_tools::drop_line(&mut app, 0, &line, 1.2);
         assert_eq!(rec.batches().len(), 2, "the dialog comes first");
         app.send_confirmed();
         let sent = &rec.batches()[2][0];
@@ -1220,6 +1294,180 @@ mod tests {
             tp: Some(1.2),
         };
         assert_eq!(sent.op, want);
+    }
+
+    #[test]
+    fn one_chart_per_account_with_its_own_orders_and_saved_layout() {
+        let (mut app, rec, key) = setup();
+        let t = TerminalRef::new(r"C:\MT5\B\terminal64.exe", "B", true);
+        let other = t.key.clone();
+        app.add_terminal(t);
+        let status = ConnStatus {
+            state: ConnState::Connected,
+            detail: String::new(),
+        };
+        let k = other.clone();
+        app.on_event(FleetEvent::Status { key: k, status }, Instant::now());
+        for (k, login) in [(&key, 1), (&other, 2)] {
+            snapshot(&mut app, k, login, 100_000.0, &[]);
+        }
+        for _ in 0..2 {
+            app.request_symbols(std::slice::from_ref(&key));
+            app.request_symbols(std::slice::from_ref(&other));
+        }
+        let asked = |k: &AccountKey| {
+            let log = rec.0.lock().unwrap();
+            log.iter()
+                .filter(|c| matches!(c, FleetCommand::LoadSymbols(x) if x == k))
+                .count()
+        };
+        assert_eq!((asked(&key), asked(&other)), (1, 1), "no account waits");
+        for k in [&key, &other] {
+            market_data(&mut app, k, Instant::now());
+        }
+        app.charts[0].key = Some(other.clone());
+        app.charts[0].timeframe = fleet_core::model::Timeframe::H4;
+        app.charts[0].quick.lots = "0.03".into();
+        let extra = app.charts[0].another();
+        app.charts.push(extra);
+        app.chart_per_account();
+        let shown: Vec<_> = app.charts.iter().map(|c| c.key.clone().unwrap()).collect();
+        assert_eq!(shown, [key.clone(), other.clone()], "one each, no doubles");
+        assert_eq!(app.charts[1].quick.lots, "0.03", "an open chart stays");
+        assert_eq!(app.charts[0].timeframe, app.charts[1].timeframe);
+
+        // Only the first account is ticked, but chart 1 trades its own account.
+        app.state.accounts.get_mut(&key).unwrap().selected = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.frame(ctx));
+        let keys = |app: &FleetApp| match &app.confirm.as_ref().expect("dialog").source {
+            crate::actions::ConfirmSource::Order(_, keys) => keys.clone(),
+            other => panic!("{other:?}"),
+        };
+        ui::chart::order(&mut app, 1, Side::Buy, None);
+        assert_eq!(
+            keys(&app),
+            std::slice::from_ref(&key),
+            "selected accounts by default"
+        );
+        app.confirm = None;
+        app.charts[1].only_this = true;
+        ui::chart::order(&mut app, 1, Side::Buy, None);
+        assert_eq!(keys(&app), std::slice::from_ref(&other));
+        assert!(app.confirm.as_ref().unwrap().title.ends_with("on B"));
+        app.send_confirmed();
+        let sent = &rec.batches()[0];
+        assert_eq!(sent.len(), 1);
+        assert_eq!((&sent[0].key, sent[0].expected_login), (&other, 2));
+        app.batches.clear();
+
+        // Without a live account behind the chart nothing falls back to the ticked ones.
+        app.charts[1].source = None;
+        ui::chart::order(&mut app, 1, Side::Buy, None);
+        assert!(app.confirm.is_none());
+
+        app.keep_charts();
+        let again = FleetApp::new(Mode::Live, Box::new(rec), app.cfg.clone(), None, None);
+        let layout = |a: &FleetApp| a.charts.iter().map(Chart::prefs).collect::<Vec<_>>();
+        assert_eq!(layout(&again), layout(&app));
+        assert_eq!(again.charts[1].quick.lots, "0.01", "lots are not saved");
+    }
+
+    #[test]
+    fn charts_side_by_side_are_independent() {
+        let (mut app, rec, key) = setup();
+        snapshot(&mut app, &key, 1, 100_000.0, &[7]);
+        market_data(&mut app, &key, Instant::now());
+        let a = app.state.accounts.get_mut(&key).unwrap();
+        a.selected = true;
+        a.symbols.push("GBPUSD".into());
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FleetApp| -> String {
+            let size = egui::vec2(1200.0, 720.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.central(ctx));
+            let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        for n in 2..=crate::chart::MAX_CHARTS {
+            app.charts[0].add = true;
+            frame(&mut app);
+            assert_eq!(app.charts.len(), n);
+        }
+        app.charts[1].symbol = "GBPUSD".into();
+        app.charts[2].timeframe = fleet_core::model::Timeframe::H1;
+        let text = frame(&mut app);
+        assert!(!text.lines().any(|t| t == "+"), "four at most");
+        assert!(!text.contains("use of"), "widget ids clash: {text}");
+        let sources: Vec<_> = app
+            .charts
+            .iter()
+            .map(|c| c.source.clone().unwrap())
+            .collect();
+        for s in &sources[..3] {
+            let asked = rec.0.lock().unwrap().iter().any(|c| {
+                matches!(c, FleetCommand::LoadRates { symbol, timeframe, .. }
+                    if *symbol == s.symbol && *timeframe == s.timeframe)
+            });
+            assert!(asked, "{s:?}");
+        }
+
+        // One chart's failure and one chart's prices stay with that chart.
+        let failed = FleetEvent::RatesFailed {
+            key: key.clone(),
+            symbol: "GBPUSD".into(),
+            timeframe: sources[1].timeframe,
+            message: "x".into(),
+        };
+        app.on_event(failed, Instant::now());
+        let bar = fleet_core::model::Bar {
+            time: 3600,
+            open: 1.09,
+            high: 1.11,
+            low: 1.08,
+            close: 1.1,
+            volume: 5,
+        };
+        let rates = fleet_core::model::Rates {
+            symbol: "EURUSD".into(),
+            timeframe: sources[2].timeframe,
+            start: 0,
+            bars: vec![bar],
+        };
+        let k = key.clone();
+        app.on_event(FleetEvent::Rates { key: k, rates }, Instant::now());
+        let errors: Vec<_> = app.charts.iter().map(|c| c.error.is_some()).collect();
+        assert_eq!(errors, [false, true, false, false]);
+        let bars: Vec<_> = app.charts.iter().map(|c| c.bars.len()).collect();
+        assert_eq!(bars, [0, 0, 1, 0]);
+
+        // An order takes symbol and lots from its own chart.
+        app.charts[1].quick.lots = "0.05".into();
+        ui::chart::order(&mut app, 1, Side::Buy, None);
+        let c = app.confirm.take().expect("dialog");
+        let crate::actions::ConfirmSource::Order(intent, _) = c.source else {
+            panic!("{:?}", c.source);
+        };
+        assert_eq!(intent.symbol, "GBPUSD");
+        assert!(c.title.contains("GBPUSD"));
+        assert!(rec.batches().is_empty());
+
+        app.charts[1].close = true;
+        frame(&mut app);
+        assert_eq!(app.charts.len(), 3);
+        assert!(app.charts.iter().all(|c| c.symbol == "EURUSD"));
+        for _ in 0..4 {
+            app.charts[0].close = true;
+            frame(&mut app);
+            app.charts[0].close = false;
+        }
+        assert_eq!(app.charts.len(), 1, "the last chart stays");
     }
 
     #[test]
@@ -1270,7 +1518,7 @@ mod tests {
         });
         let rates = fleet_core::model::Rates {
             symbol: "EURUSD".into(),
-            timeframe: app.chart.timeframe,
+            timeframe: app.charts[0].timeframe,
             start: 0,
             bars: bars.collect(),
         };
@@ -1281,7 +1529,7 @@ mod tests {
         let label = find(&texts, "Buy 1 ").expect("entry line");
         let on_line = Pos2::new(600.0, label.bottom() + 1.0);
         let below = on_line + egui::vec2(0.0, 40.0);
-        let scroll = app.chart.scroll;
+        let scroll = app.charts[0].scroll;
 
         frame(&mut app, vec![Event::PointerMoved(on_line)]);
         frame(
@@ -1303,7 +1551,7 @@ mod tests {
             panic!("{:?}", c.exec);
         };
         assert!(sl > 1.08 && sl < 1.1, "{sl}");
-        assert_eq!(app.chart.scroll, scroll, "the chart did not scroll");
+        assert_eq!(app.charts[0].scroll, scroll, "the chart did not scroll");
         assert!(rec.batches().is_empty());
         app.confirm = None;
 
@@ -1314,7 +1562,7 @@ mod tests {
         let moved = empty + egui::vec2(60.0, 0.0);
         frame(&mut app, vec![Event::PointerMoved(moved)]);
         frame(&mut app, vec![button(moved, PointerButton::Primary, false)]);
-        assert!(app.confirm.is_none() && app.chart.scroll > scroll);
+        assert!(app.confirm.is_none() && app.charts[0].scroll > scroll);
 
         frame(
             &mut app,

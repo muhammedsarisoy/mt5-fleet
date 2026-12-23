@@ -1,16 +1,16 @@
-//! Candlestick chart with quick order buttons. Orders go to the selected accounts and
-//! through the same plan and confirm dialog as every other order.
+//! Candlestick chart with quick order buttons. Orders go to the selected accounts, or only
+//! to the chart's own account, through the same plan and confirm dialog as every other order.
 
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke,
 };
-use fleet_core::model::{Bar, Side, Timeframe};
+use fleet_core::model::{AccountKey, Bar, Side, Timeframe};
 
 use crate::actions::ConfirmSource;
 use crate::app::FleetApp;
-use crate::chart::{lines, Handle, Source};
+use crate::chart::{lines, Handle, Source, MAX_CHARTS};
 use crate::orders::EntryChoice;
 use crate::ui::chart_tools;
 
@@ -20,112 +20,183 @@ const ENTRY: Color32 = Color32::from_rgb(90, 150, 240);
 const ORDER: Color32 = Color32::from_rgb(220, 170, 60);
 const AXIS_W: f32 = 74.0;
 const TIME_H: f32 = 18.0;
+/// Space between charts.
+const GAP: f32 = 8.0;
 const QUOTE_EVERY: Duration = Duration::from_millis(500);
 
+/// Screen places of `n` charts: up to two in one row, more in two rows.
+fn cells(area: Rect, n: usize) -> Vec<Rect> {
+    let top = if n > 2 { n.div_ceil(2) } else { n };
+    let rows = [top, n - top];
+    let used = if n > top { 2.0 } else { 1.0 };
+    let height = (area.height() - GAP * (used - 1.0)) / used;
+    let mut out = Vec::new();
+    for (row, count) in rows.into_iter().enumerate() {
+        let width = (area.width() - GAP * (count as f32 - 1.0)) / count as f32;
+        for column in 0..count {
+            let at = vec2((width + GAP) * column as f32, (height + GAP) * row as f32);
+            out.push(Rect::from_min_size(area.min + at, vec2(width, height)));
+        }
+    }
+    out
+}
+
+/// All charts, side by side. Each has its own account, symbol, timeframe and order fields.
 pub fn show(ui: &mut egui::Ui, app: &mut FleetApp) {
+    let area = ui.available_rect_before_wrap();
+    for (i, cell) in cells(area, app.charts.len()).into_iter().enumerate() {
+        let builder = egui::UiBuilder::new().max_rect(cell).id_salt(("chart", i));
+        let mut child = ui.new_child(builder);
+        child.set_clip_rect(cell.intersect(ui.clip_rect()));
+        show_one(&mut child, app, i);
+    }
+    ui.advance_cursor_after_rect(area);
+    // After drawing, so the numbers above stay valid.
+    if app.charts.len() > 1 {
+        app.charts.retain(|c| !c.close);
+    }
+    if app.charts.len() < MAX_CHARTS {
+        if let Some(c) = app.charts.iter_mut().find(|c| c.add) {
+            c.add = false;
+            let new = c.another();
+            app.charts.push(new);
+        }
+    }
+}
+
+fn show_one(ui: &mut egui::Ui, app: &mut FleetApp, i: usize) {
     let now = Instant::now();
-    let source = pick_source(app, now);
-    app.chart.show(source);
-    toolbar(ui, app);
-    order_bar(ui, app);
+    let source = pick_source(app, i, now);
+    app.charts[i].show(source);
+    toolbar(ui, app, i);
+    order_bar(ui, app, i);
     let rect = ui.available_rect_before_wrap();
     let plot = Rect::from_min_max(rect.min, rect.max - vec2(AXIS_W, TIME_H));
     if plot.width() < 60.0 || plot.height() < 40.0 {
         return;
     }
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
-    interact(ui, app, &response, plot);
-    request(app, plot, now);
-    draw(ui, app, rect, plot, response.hover_pos());
+    interact(ui, app, i, &response, plot);
+    request(app, i, plot, now);
+    draw(ui, app, i, rect, plot, response.hover_pos());
 }
 
 /// The chosen account, or the first live one. None while nothing is live.
-fn pick_source(app: &mut FleetApp, now: Instant) -> Option<Source> {
+fn pick_source(app: &mut FleetApp, i: usize, now: Instant) -> Option<Source> {
     let accounts = &app.state.accounts;
     let live = |k: &String| accounts.get(k).is_some_and(|a| a.is_live(now));
     // Stays on a chosen account that is offline, so the chart never switches by itself.
-    if app
-        .chart
+    if app.charts[i]
         .key
         .as_ref()
         .is_some_and(|k| !accounts.contains_key(k))
     {
-        app.chart.key = None;
+        app.charts[i].key = None;
     }
-    if app.chart.key.is_none() {
-        app.chart.key = accounts.keys().find(|k| live(k)).cloned();
+    if app.charts[i].key.is_none() {
+        app.charts[i].key = accounts.keys().find(|k| live(k)).cloned();
     }
-    let key = app.chart.key.clone().filter(live)?;
+    let key = app.charts[i].key.clone().filter(live)?;
     let account = app.account_id(&key)?;
     app.request_symbols(std::slice::from_ref(&key));
     let a = &app.state.accounts[&key];
     if !a.symbols_loaded {
         // Keep the bars through the short reload after a reconnect.
-        return app
-            .chart
+        return app.charts[i]
             .source
             .clone()
             .filter(|s| s.key == key && s.account == account);
     }
-    if !a.symbols.contains(&app.chart.symbol) {
+    if !a.symbols.contains(&app.charts[i].symbol) {
         // Brokers add suffixes: EURUSD can be EURUSD.a on this one.
-        let wanted = &app.chart.symbol;
+        let wanted = &app.charts[i].symbol;
         let close = fleet_core::symbols::resolve_symbol(wanted, &a.symbols);
-        app.chart.symbol = close.or_else(|| a.symbols.first().cloned())?;
+        app.charts[i].symbol = close.or_else(|| a.symbols.first().cloned())?;
     }
     Some(Source {
         key,
         account,
-        symbol: app.chart.symbol.clone(),
-        timeframe: app.chart.timeframe,
+        symbol: app.charts[i].symbol.clone(),
+        timeframe: app.charts[i].timeframe,
     })
 }
 
-fn toolbar(ui: &mut egui::Ui, app: &mut FleetApp) {
+fn toolbar(ui: &mut egui::Ui, app: &mut FleetApp, i: usize) {
     ui.horizontal_wrapped(|ui| {
-        let current = app.chart.key.clone();
+        let current = app.charts[i].key.clone();
         let label = current.as_ref().map_or("-".into(), |k| app.state.label(k));
         egui::ComboBox::from_id_salt("chart-account")
             .selected_text(label)
             .show_ui(ui, |ui| {
                 for (k, a) in &app.state.accounts {
-                    ui.selectable_value(&mut app.chart.key, Some(k.clone()), &a.terminal.label);
+                    ui.selectable_value(&mut app.charts[i].key, Some(k.clone()), &a.terminal.label);
                 }
             })
             .response
-            .on_hover_text("Prices come from this account. Orders go to the selected accounts.");
+            .on_hover_text("Prices come from this account.");
         egui::ComboBox::from_id_salt("chart-symbol")
-            .selected_text(RichText::new(&app.chart.symbol).strong())
+            .selected_text(RichText::new(&app.charts[i].symbol).strong())
             .show_ui(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut app.chart.symbol_filter).hint_text("search"),
+                    egui::TextEdit::singleline(&mut app.charts[i].symbol_filter)
+                        .hint_text("search"),
                 );
-                let needle = app.chart.symbol_filter.trim().to_uppercase();
+                let needle = app.charts[i].symbol_filter.trim().to_uppercase();
                 let symbols = current.as_ref().and_then(|k| app.state.accounts.get(k));
                 for s in symbols.iter().flat_map(|a| &a.symbols) {
                     if s.to_uppercase().contains(&needle) {
-                        ui.selectable_value(&mut app.chart.symbol, s.clone(), s);
+                        ui.selectable_value(&mut app.charts[i].symbol, s.clone(), s);
                     }
                 }
             });
         for tf in Timeframe::ALL {
-            ui.selectable_value(&mut app.chart.timeframe, tf, format!("{tf:?}"));
+            ui.selectable_value(&mut app.charts[i].timeframe, tf, format!("{tf:?}"));
         }
         if ui.button("Latest").clicked() {
-            app.chart.scroll = -6.0;
+            app.charts[i].scroll = -6.0;
+        }
+        let count = app.charts.len();
+        // Short names once charts share the width, so this stays one line.
+        let name = if count > 1 { "+" } else { "+ Chart" };
+        if count < MAX_CHARTS && ui.button(name).on_hover_text("Add a chart").clicked() {
+            app.charts[i].add = true;
+        }
+        if count > 1 && ui.button("×").on_hover_text("Close this chart").clicked() {
+            app.charts[i].close = true;
         }
     });
 }
 
-fn order_bar(ui: &mut egui::Ui, app: &mut FleetApp) {
-    let targets = app.state.selected_keys();
+/// Accounts that orders from this chart go to.
+pub(super) fn targets(app: &FleetApp, i: usize) -> Vec<AccountKey> {
+    if app.charts[i].only_this {
+        let source = app.charts[i].source.as_ref();
+        source.map(|s| s.key.clone()).into_iter().collect()
+    } else {
+        app.state.selected_keys()
+    }
+}
+
+/// Says where orders from this chart go.
+pub(super) fn target_text(app: &FleetApp, i: usize) -> String {
+    let c = &app.charts[i];
+    match (&c.key, app.state.selected_keys().len()) {
+        (Some(k), _) if c.only_this => format!("only {}", app.state.label(k)),
+        (None, _) if c.only_this => "only this account".into(),
+        (_, 0) => "none selected".into(),
+        (_, n) => format!("to {n} selected"),
+    }
+}
+
+fn order_bar(ui: &mut egui::Ui, app: &mut FleetApp, i: usize) {
+    let targets = targets(app, i);
     let mut side = None;
     ui.horizontal_wrapped(|ui| {
         let ready = !targets.is_empty()
-            && app.chart.source.is_some()
+            && app.charts[i].source.is_some()
             && !app.busy()
             && app.confirm.is_none();
-        let (bid, ask) = match quote(app) {
+        let (bid, ask) = match quote(app, i) {
             Some((b, a, digits)) => (format!("{b:.digits$}"), format!("{a:.digits$}")),
             None => ("-".into(), "-".into()),
         };
@@ -142,7 +213,7 @@ fn order_bar(ui: &mut egui::Ui, app: &mut FleetApp) {
                 side = Some(s);
             }
         }
-        let f = &mut app.chart.quick;
+        let f = &mut app.charts[i].quick;
         for (name, value, hint) in [
             ("Lots", &mut f.lots, ""),
             ("SL", &mut f.sl, "none"),
@@ -152,31 +223,35 @@ fn order_bar(ui: &mut egui::Ui, app: &mut FleetApp) {
             ui.add(
                 egui::TextEdit::singleline(value)
                     .hint_text(hint)
-                    .desired_width(64.0),
+                    .desired_width(56.0),
             );
         }
-        ui.label(if targets.is_empty() {
-            "Select accounts in the list below to trade.".to_string()
-        } else {
-            format!(
-                "to {} selected account(s), asks before sending",
-                targets.len()
-            )
-        });
+        let text = target_text(app, i);
+        egui::ComboBox::from_id_salt("chart-target")
+            .width(92.0)
+            .truncate()
+            .selected_text(&text)
+            .show_ui(ui, |ui| {
+                let only = &mut app.charts[i].only_this;
+                ui.selectable_value(only, false, "Selected accounts (ticked below)");
+                ui.selectable_value(only, true, "Only this chart's account");
+            })
+            .response
+            .on_hover_text(format!("Orders from this chart: {text}"));
     });
     if let Some(side) = side {
-        order(app, side, None);
+        order(app, i, side, None);
     }
 }
 
-/// Opens the confirm dialog for an order on the selected accounts: at the market, or a
-/// pending one at a price.
-pub fn order(app: &mut FleetApp, side: Side, pending: Option<(EntryChoice, f64)>) {
-    let targets = app.state.selected_keys();
-    let Some(source) = &app.chart.source else {
+/// Opens the confirm dialog for an order on the chart's target accounts: at the market, or
+/// a pending one at a price.
+pub fn order(app: &mut FleetApp, i: usize, side: Side, pending: Option<(EntryChoice, f64)>) {
+    let targets = targets(app, i);
+    let Some(source) = &app.charts[i].source else {
         return;
     };
-    let mut form = app.chart.quick.clone();
+    let mut form = app.charts[i].quick.clone();
     form.symbol = source.symbol.clone();
     form.side = side;
     if let Some((entry, price)) = pending {
@@ -186,11 +261,12 @@ pub fn order(app: &mut FleetApp, side: Side, pending: Option<(EntryChoice, f64)>
     match form.to_intent(app.cfg.magic, app.cfg.deviation_points) {
         Ok(intent) => {
             let at = pending.map_or(String::new(), |(e, p)| format!(" {e:?} {p}"));
-            let title = format!(
-                "{side:?}{at} {} on {} account(s)",
-                intent.symbol,
-                targets.len()
-            );
+            let to = if app.charts[i].only_this {
+                app.state.label(&source.key)
+            } else {
+                format!("{} account(s)", targets.len())
+            };
+            let title = format!("{side:?}{at} {} on {to}", intent.symbol);
             app.open_confirm(title, ConfirmSource::Order(intent, targets));
         }
         Err(e) => app.state.push_log(None, format!("chart order: {e}"), true),
@@ -198,16 +274,16 @@ pub fn order(app: &mut FleetApp, side: Side, pending: Option<(EntryChoice, f64)>
 }
 
 /// Bid, ask and digits of the shown symbol, only while the quote is fresh.
-pub(super) fn quote(app: &FleetApp) -> Option<(f64, f64, usize)> {
-    let s = app.chart.source.as_ref()?;
+pub(super) fn quote(app: &FleetApp, i: usize) -> Option<(f64, f64, usize)> {
+    let s = app.charts[i].source.as_ref()?;
     let a = app.state.accounts.get(&s.key)?;
     let (t, at) = a.ticks.get(&s.symbol)?;
     let digits = a.specs.get(&s.symbol)?.digits as usize;
     (at.elapsed() < Duration::from_secs(3)).then_some((t.bid, t.ask, digits))
 }
 
-fn view(app: &FleetApp, plot: Rect) -> Option<View> {
-    let c = &app.chart;
+fn view(app: &FleetApp, i: usize, plot: Rect) -> Option<View> {
+    let c = &app.charts[i];
     let range = visible(c.bars.len(), c.scroll, c.bar_width, plot.width());
     let (low, high) = price_range(&c.bars[range])?;
     Some(View {
@@ -220,18 +296,18 @@ fn view(app: &FleetApp, plot: Rect) -> Option<View> {
     })
 }
 
-fn interact(ui: &egui::Ui, app: &mut FleetApp, r: &egui::Response, plot: Rect) {
+fn interact(ui: &egui::Ui, app: &mut FleetApp, i: usize, r: &egui::Response, plot: Rect) {
     let mut held = false;
-    if let Some(v) = view(app, plot) {
-        held = chart_tools::drag_line(ui, app, r, &v);
-        chart_tools::menu(app, r, &v);
+    if let Some(v) = view(app, i, plot) {
+        held = chart_tools::drag_line(ui, app, i, r, &v);
+        chart_tools::menu(app, i, r, &v);
     }
-    let c = &mut app.chart;
+    let c = &mut app.charts[i];
     if !held && r.dragged_by(egui::PointerButton::Primary) {
         c.scroll_by(r.drag_delta().x / c.bar_width, plot.width() / c.bar_width);
     }
     if r.hovered() {
-        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        let wheel = ui.input(|input| input.smooth_scroll_delta.y);
         if wheel != 0.0 {
             // Zooms around the right edge, so the newest bars stay where they are.
             c.bar_width = (c.bar_width * (wheel * 0.003).exp()).clamp(1.5, 40.0);
@@ -240,8 +316,8 @@ fn interact(ui: &egui::Ui, app: &mut FleetApp, r: &egui::Response, plot: Rect) {
     }
 }
 
-fn request(app: &mut FleetApp, plot: Rect, now: Instant) {
-    let c = &mut app.chart;
+fn request(app: &mut FleetApp, i: usize, plot: Rect, now: Instant) {
+    let c = &mut app.charts[i];
     let visible = plot.width() / c.bar_width;
     let want_older = !c.bars.is_empty() && c.scroll + visible + 50.0 > c.bars.len() as f32;
     if let Some(cmd) = c.next_request(want_older, now) {
@@ -327,8 +403,8 @@ fn time_text(time: i64, tf: Timeframe) -> String {
         .unwrap_or_default()
 }
 
-fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<Pos2>) {
-    let c = &app.chart;
+fn draw(ui: &egui::Ui, app: &FleetApp, i: usize, rect: Rect, plot: Rect, pointer: Option<Pos2>) {
+    let c = &app.charts[i];
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     let (text, grid) = (visuals.text_color(), visuals.faint_bg_color);
@@ -347,7 +423,7 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
         return message("Waiting for an account to connect…");
     };
     let range = visible(c.bars.len(), c.scroll, c.bar_width, plot.width());
-    let Some(v) = view(app, plot) else {
+    let Some(v) = view(app, i, plot) else {
         return message(c.error.as_deref().unwrap_or("Loading prices…"));
     };
     let (low, high) = (v.low, v.high);
@@ -453,7 +529,7 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
         level(*price, Color32::WHITE, format!("{what}: {price:.digits$}"));
         tag(v.y(*price), format!("{price:.digits$}"), ENTRY);
     }
-    if let Some((bid, _, _)) = quote(app).filter(|q| q.0 > low && q.0 < high) {
+    if let Some((bid, _, _)) = quote(app, i).filter(|q| q.0 > low && q.0 < high) {
         level(bid, Color32::GRAY, String::new());
         tag(v.y(bid), format!("{bid:.digits$}"), Color32::from_gray(90));
     }
@@ -484,7 +560,7 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
         b.close,
         b.volume
     );
-    painter.text(
+    bars.text(
         plot.min + vec2(6.0, 4.0),
         Align2::LEFT_TOP,
         head,
@@ -510,6 +586,22 @@ fn draw(ui: &egui::Ui, app: &FleetApp, rect: Rect, plot: Rect, pointer: Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charts_share_the_area_without_overlap() {
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(1000.0, 500.0));
+        assert_eq!(cells(area, 1), [area]);
+        for n in 2..=MAX_CHARTS {
+            let c = cells(area, n);
+            assert_eq!(c.len(), n);
+            for (i, a) in c.iter().enumerate() {
+                assert!(area.expand(0.01).contains_rect(*a));
+                assert!(c[i + 1..].iter().all(|b| !a.intersects(*b)));
+            }
+        }
+        let two = cells(area, 2);
+        assert_eq!(two[0].y_range(), two[1].y_range(), "side by side");
+    }
 
     #[test]
     fn steps_are_round() {

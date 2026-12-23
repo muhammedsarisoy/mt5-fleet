@@ -88,15 +88,13 @@ impl FleetApp {
         });
     }
 
-    /// Asks for the symbol list of accounts that do not have it yet (at most every 2 s).
+    /// Asks for the symbol list of accounts that do not have it yet (each at most every 2 s).
     pub fn request_symbols(&mut self, keys: &[AccountKey]) {
-        if self
-            .last_symbols_request
-            .is_some_and(|t| t.elapsed().as_secs() < 2)
-        {
-            return;
-        }
         for k in keys {
+            let asked = self.last_symbols_request.get(k);
+            if asked.is_some_and(|t| t.elapsed().as_secs() < 2) {
+                continue;
+            }
             if self
                 .state
                 .accounts
@@ -104,7 +102,7 @@ impl FleetApp {
                 .is_some_and(|a| a.is_connected() && !a.symbols_loaded)
             {
                 self.backend.send(FleetCommand::LoadSymbols(k.clone()));
-                self.last_symbols_request = Some(Instant::now());
+                self.last_symbols_request.insert(k.clone(), Instant::now());
             }
         }
     }

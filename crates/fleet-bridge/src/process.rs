@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use fleet_core::backend::{ConnState, ConnStatus, ExecOp, FleetBackend, FleetCommand, FleetEvent};
-use fleet_core::model::{AccountKey, TerminalRef, TradeResult};
+use fleet_core::model::{AccountKey, TerminalRef, Timeframe, TradeResult};
 use fleet_core::protocol::{
     results, ErrorCode, Op, Request, WorkerError, WorkerMessage, PROTOCOL_VERSION,
 };
@@ -131,10 +131,16 @@ enum SlotMsg {
 }
 
 enum SlotCmd {
-    Execute { items: Vec<QueuedOp> },
+    Execute {
+        items: Vec<QueuedOp>,
+    },
     LoadSymbols,
     LoadMarketData(String),
-    LoadRates(Op),
+    LoadRates {
+        symbol: String,
+        timeframe: Timeframe,
+        op: Op,
+    },
     Reconnect,
     Stop,
 }
@@ -183,14 +189,26 @@ fn run_router(cfg: ProcessConfig, rx: Receiver<FleetCommand>, evt: Sender<FleetE
                 count,
             } => {
                 let op = Op::Rates {
-                    symbol,
+                    symbol: symbol.clone(),
                     timeframe,
                     start,
                     count,
                 };
                 match op.validate() {
-                    Ok(()) => send_slot(&slots, &key, SlotCmd::LoadRates(op)),
-                    Err(message) => drop(evt.send(FleetEvent::RatesFailed { key, message })),
+                    Ok(()) => {
+                        let cmd = SlotCmd::LoadRates {
+                            symbol,
+                            timeframe,
+                            op,
+                        };
+                        send_slot(&slots, &key, cmd)
+                    }
+                    Err(message) => drop(evt.send(FleetEvent::RatesFailed {
+                        key,
+                        symbol,
+                        timeframe,
+                        message,
+                    })),
                 }
             }
             FleetCommand::Execute { batch_id, ops } => {
@@ -279,7 +297,10 @@ enum Pending {
     Symbols,
     Spec,
     Tick,
-    Rates,
+    Rates {
+        symbol: String,
+        timeframe: Timeframe,
+    },
     /// A read asked before the connection or account changed. Its answer may be old
     /// data, so it is ignored. Kept for the read timeout.
     VoidRead,
@@ -561,7 +582,7 @@ impl Slot {
                 }
                 self.pump();
             }
-            SlotCmd::LoadSymbols | SlotCmd::LoadMarketData(_) | SlotCmd::LoadRates(_)
+            SlotCmd::LoadSymbols | SlotCmd::LoadMarketData(_) | SlotCmd::LoadRates { .. }
                 if self.reads_pending() + 2 > MAX_PENDING_READS =>
             {
                 self.log("worker is slow to answer; market data request dropped");
@@ -584,9 +605,13 @@ impl Slot {
                     self.request(Op::Tick { symbol }, None, Pending::Tick);
                 }
             }
-            SlotCmd::LoadRates(op) => {
+            SlotCmd::LoadRates {
+                symbol,
+                timeframe,
+                op,
+            } => {
                 if self.is_online() {
-                    self.request(op, None, Pending::Rates);
+                    self.request(op, None, Pending::Rates { symbol, timeframe });
                 }
             }
             SlotCmd::Reconnect => {
@@ -709,7 +734,7 @@ impl Slot {
         for (p, _) in self.pending.values_mut() {
             if matches!(
                 p,
-                Pending::Symbols | Pending::Spec | Pending::Tick | Pending::Rates
+                Pending::Symbols | Pending::Spec | Pending::Tick | Pending::Rates { .. }
             ) {
                 *p = Pending::VoidRead;
             }
@@ -783,11 +808,13 @@ impl Slot {
                 Ok(tick) => drop(self.evt.send(FleetEvent::Tick { key, tick })),
                 Err(e) => self.log(format!("tick failed: {}", e.message)),
             },
-            Pending::Rates => {
+            Pending::Rates { symbol, timeframe } => {
                 let e = match outcome.and_then(|v| decode(results::rates(v))) {
                     Ok(rates) => FleetEvent::Rates { key, rates },
                     Err(e) => FleetEvent::RatesFailed {
                         key,
+                        symbol,
+                        timeframe,
                         message: e.message,
                     },
                 };

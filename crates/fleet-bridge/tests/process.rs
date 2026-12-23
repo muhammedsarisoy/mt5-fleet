@@ -178,7 +178,7 @@ fn price_history_and_its_errors_arrive() {
         });
     }
     let failed = |ev: &[FleetEvent]| {
-        let f = |e: &&FleetEvent| matches!(e, FleetEvent::RatesFailed { .. });
+        let f = |e: &&FleetEvent| matches!(e, FleetEvent::RatesFailed { timeframe, .. } if *timeframe == fleet_core::model::Timeframe::H1);
         ev.iter().filter(f).count()
     };
     let got = |ev: &[FleetEvent]| {
@@ -187,6 +187,9 @@ fn price_history_and_its_errors_arrive() {
     };
     let ev = collect(&b, Duration::from_secs(5), |ev| got(ev) && failed(ev) == 2);
     assert!(got(&ev) && failed(&ev) == 2, "{ev:#?}");
+    let nope =
+        |e: &FleetEvent| matches!(e, FleetEvent::RatesFailed { symbol, .. } if symbol == "NOPE");
+    assert!(ev.iter().any(nope), "a failure names its symbol: {ev:#?}");
 }
 
 #[test]

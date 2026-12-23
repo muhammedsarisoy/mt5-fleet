@@ -104,8 +104,11 @@ pub enum FleetEvent {
         key: AccountKey,
         rates: Rates,
     },
+    /// `symbol` and `timeframe` as requested: one account can have several requests open.
     RatesFailed {
         key: AccountKey,
+        symbol: String,
+        timeframe: Timeframe,
         message: String,
     },
     OpResult {
