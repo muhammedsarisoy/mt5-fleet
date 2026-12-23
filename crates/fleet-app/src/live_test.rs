@@ -318,6 +318,93 @@ fn algo_off_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
     })
 }
 
+/// Sends what a chart action put into the confirm dialog.
+fn send_chart_dialog(app: &mut FleetApp, title: &str, ops: usize) -> Res {
+    let c = app.confirm.take();
+    let c = c.ok_or(format!("{title}: no dialog: {:?}", app.chart.note))?;
+    confirm_and_send(app, title, c.source, ops)
+}
+
+/// The chart: price history, buy button, dragged stop, right-click order, dragged order.
+fn chart_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
+    use crate::chart::{lines, Handle, Source};
+    use crate::ui::{chart, chart_tools};
+    app.cfg.magic = MAGIC;
+    app.request_symbols(keys);
+    wait(app, 20, "symbols", |a| {
+        keys.iter().all(|k| a.state.accounts[k].symbols_loaded)
+    })?;
+    let key = &keys[0];
+    let account = app.account_id(key).ok_or("no account")?;
+    app.chart.show(Some(Source {
+        key: key.clone(),
+        account,
+        symbol: "EURUSD".into(),
+        timeframe: app.chart.timeframe,
+    }));
+    let cmd = app.chart.next_request(false, Instant::now());
+    app.backend.send(cmd.ok_or("no history request")?);
+    wait(app, 20, "price history", |a| a.chart.bars.len() > 100)?;
+    println!("{} bars", app.chart.bars.len());
+
+    for k in keys {
+        app.state.accounts.get_mut(k).unwrap().selected = true;
+    }
+    chart::order(app, fleet_core::model::Side::Buy, None);
+    send_chart_dialog(app, "chart buy", keys.len())?;
+    wait(app, 10, "positions open", |a| counts(a, keys, 1, 0))?;
+
+    let round = |p: f64| (p * 1e5).round() / 1e5;
+    let drag = |app: &mut FleetApp, handle: Handle, price: f64| -> Res {
+        let s = snap(app, key).ok_or("no snapshot")?;
+        let line = lines(s, "EURUSD").into_iter().find(|l| l.handle == handle);
+        chart_tools::drop_line(app, &line.ok_or("no line")?, price);
+        send_chart_dialog(app, &format!("drag {handle:?}"), 1)
+    };
+    let now = snap(app, key).unwrap().positions[0].price_current;
+    let (sl, tp) = (round(now - 0.003), round(now + 0.003));
+    drag(app, Handle::Entry, sl)?;
+    // The next drag keeps the live SL, so it has to be in the snapshot first.
+    wait(app, 10, "SL", |a| {
+        snap(a, key).is_some_and(|s| s.positions.first().is_some_and(|p| p.sl == Some(sl)))
+    })?;
+    drag(app, Handle::Entry, tp)?;
+    wait(app, 10, "SL and TP", |a| {
+        let p = snap(a, key).and_then(|s| s.positions.first().cloned());
+        p.is_some_and(|p| p.sl == Some(sl) && p.tp == Some(tp))
+    })?;
+    let moved = round(now - 0.004);
+    drag(app, Handle::PositionSl, moved)?;
+    wait(app, 10, "moved SL, same TP", |a| {
+        let p = snap(a, key).and_then(|s| s.positions.first().cloned());
+        p.is_some_and(|p| p.sl == Some(moved) && p.tp == Some(tp))
+    })?;
+
+    let limit = round(now - 0.01);
+    let pending = Some((EntryChoice::Limit, limit));
+    chart::order(app, fleet_core::model::Side::Buy, pending);
+    send_chart_dialog(app, "right-click buy limit", keys.len())?;
+    wait(app, 10, "pending orders", |a| counts(a, keys, 1, 1))?;
+    let lower = round(now - 0.011);
+    drag(app, Handle::Order, lower)?;
+    wait(app, 10, "moved order", |a| {
+        snap(a, key).is_some_and(|s| s.orders.first().is_some_and(|o| o.price == lower))
+    })?;
+    confirm_and_send(
+        app,
+        "bulk flatten",
+        bulk(BulkAction::Flatten, keys),
+        2 * keys.len(),
+    )?;
+    wait(app, 10, "flat", |a| counts(a, keys, 0, 0))
+}
+
+#[test]
+#[ignore = "sends orders to live MetaQuotes demo accounts"]
+fn live_demo_chart_tools() {
+    run(chart_scenario);
+}
+
 #[test]
 #[ignore = "sends orders to live MetaQuotes demo accounts"]
 fn live_demo_orders_bulk_and_auto_flatten() {

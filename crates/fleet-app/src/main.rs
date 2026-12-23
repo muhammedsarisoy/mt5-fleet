@@ -8,6 +8,7 @@
 
 mod actions;
 mod app;
+mod background;
 mod chart;
 mod config;
 mod flatten_watch;
@@ -75,10 +76,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "mt5-fleet",
         options,
-        Box::new(move |_cc| {
-            Ok(Box::new(FleetApp::new(
-                mode, backend, cfg, cfg_path, banner,
-            )))
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            let app = FleetApp::new(mode, backend, cfg, cfg_path, banner);
+            Ok(Box::new(background::Shared::start(app, move || {
+                ctx.request_repaint()
+            })))
         }),
     )
 }

@@ -55,6 +55,9 @@ pub struct FleetApp {
     /// Terminals whose window we hid; shown again when the app closes.
     mt5_hidden: BTreeSet<AccountKey>,
     hide_checked: Option<Instant>,
+    /// Last time events were handled, by a frame or by the background thread.
+    pub last_tick: Instant,
+    pub closed: bool,
     pub risk: RiskTracker,
     /// Automatic flattens, until everything they had to close is gone.
     pub flattens: Vec<FlattenWatch>,
@@ -96,6 +99,8 @@ impl FleetApp {
             mt5_shown: BTreeSet::new(),
             mt5_hidden: BTreeSet::new(),
             hide_checked: None,
+            last_tick: Instant::now(),
+            closed: false,
             risk: RiskTracker::default(),
             flattens: Vec::new(),
             confirm: None,
@@ -239,6 +244,7 @@ impl FleetApp {
 
     fn drain_events(&mut self) {
         let now = Instant::now();
+        self.last_tick = now;
         // Bounded per frame so a flood cannot freeze the UI.
         for _ in 0..2_000 {
             match self.backend.try_recv() {
@@ -455,9 +461,17 @@ impl FleetApp {
     }
 }
 
-impl eframe::App for FleetApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl FleetApp {
+    /// Everything that must go on without a window: events, risk rules, saving.
+    pub fn tick(&mut self) {
         self.drain_events();
+        self.hide_mt5_windows(Instant::now());
+        self.save_if_due(false);
+    }
+
+    /// Draws one frame.
+    pub fn frame(&mut self, ctx: &egui::Context) {
+        self.tick();
         self.top_bar(ctx);
         if self.cfg.ui.show_log {
             ui::log::show(ctx, &self.state);
@@ -482,12 +496,11 @@ impl eframe::App for FleetApp {
             ui::confirm::show(ctx, self);
         }
         self.central(ctx);
-        self.hide_mt5_windows(Instant::now());
-        self.save_if_due(false);
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    pub fn close(&mut self) {
+        self.closed = true;
         self.save_if_due(true);
         self.restore_mt5_windows();
         self.backend.send(FleetCommand::Shutdown);
