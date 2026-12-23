@@ -45,9 +45,9 @@ To look around without MT5, run `mt5-fleet.exe --mock` (simulated accounts, noth
 ## Know the limits
 
 - Risk rules only work while mt5-fleet is running and the terminal is connected. They do not replace a stop loss.
-- Automatic flatten is attempted **once** per breach. If something stays open, a red bar names it and the reason:
-  close it yourself. Only when the terminal refused because Algo Trading was off does mt5-fleet try once more, after
-  you turn it on again on the same day, with the same rules and the account still in breach. The red bar and that retry are lost if you restart mt5-fleet.
+- Automatic flatten is attempted **once** per breach and never tried again, for example when the market is closed or
+  Algo Trading is off at that moment. If something stays open, a red bar names the account, the position and the
+  reason: close it yourself. The red bar is lost if you restart mt5-fleet.
 - Market orders use the price at execution. The app re-checks price and risk when you press Send, but the allowed
   slippage is applied to the quote the terminal has a moment later, so a fast market can fill worse than shown.
 - "State unknown" means an order may or may not have reached the terminal. Check the terminal before sending again.

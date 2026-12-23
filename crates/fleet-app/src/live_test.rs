@@ -10,6 +10,8 @@
 //! Nothing is sent unless every account is on `MetaQuotes-Demo` and has no open
 //! positions or orders. Run with `--test-threads=1`: the tests share the accounts.
 
+use std::collections::BTreeMap;
+
 use fleet_core::fleet::{BulkAction, BulkFilter};
 use fleet_core::model::{AccountSnapshot, TradeResult};
 use fleet_core::risk::{BreachAction, Limit, RiskLevel, RiskRules};
@@ -25,6 +27,8 @@ type Res<T = ()> = Result<T, String>;
 thread_local! {
     /// The demo accounts this test run started with, checked to be empty.
     static START: std::cell::RefCell<BTreeMap<AccountKey, AccountId>> = Default::default();
+    /// Set once the test sent any close or cancel itself.
+    static CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn wait(app: &mut FleetApp, secs: u64, what: &str, f: impl Fn(&FleetApp) -> bool) -> Res {
@@ -109,6 +113,12 @@ fn confirm_and_send(app: &mut FleetApp, title: &str, source: ConfirmSource, ops:
     for _ in 0..40 {
         let all: Vec<AccountKey> = app.state.accounts.keys().cloned().collect();
         demo_only(app, &all)?;
+        if !matches!(
+            app.confirm.as_ref().map(|c| &c.source),
+            Some(ConfirmSource::Order(..))
+        ) {
+            CLOSING.set(true);
+        }
         app.send_confirmed();
         if app.next_batch != before {
             return finish(app, app.next_batch, ops);
@@ -273,25 +283,29 @@ fn algo_off_scenario(app: &mut FleetApp, keys: &[AccountKey]) -> Res {
             .any(|w| w.key == *off && w.alert(Instant::now()).is_some())
     })?;
     for text in app.flattens.iter().filter_map(|w| w.alert(Instant::now())) {
-        println!("alert: {text}");
+        // Without the account, which must not end up in logs.
+        println!("alert: {}", text.split_once(". ").map_or("", |t| t.1));
     }
     wait(app, 10, "other accounts flat", |a| {
         counts(a, &keys[1..], 0, 0)
     })?;
-    let _ = wait(app, 3, "", |_| false);
+    set_algo(app, off, true)?;
+    let _ = wait(app, 4, "", |_| false);
     let sent = first + keys.len() as u64 - 1;
     if app.next_batch != sent || !counts(app, &keys[..1], 1, 0) {
-        return Err("nothing may be sent while Algo Trading is off".into());
+        return Err("a failed flatten must not be sent again".into());
     }
-    set_algo(app, off, true)?;
-    wait(app, 15, "retry closed the position", |a| {
-        counts(a, keys, 0, 0) && a.flattens.is_empty() && !a.busy()
-    })?;
-    if app.next_batch != sent + 1 {
-        return Err("expected exactly one retry batch".into());
-    }
-    println!("retry closed the position after Algo Trading came back");
-    Ok(())
+    println!("nothing was sent again after Algo Trading came back");
+    // What the user does now: close it with the bulk action.
+    confirm_and_send(
+        app,
+        "bulk flatten",
+        bulk(BulkAction::Flatten, &keys[..1]),
+        1,
+    )?;
+    wait(app, 10, "flat and alert gone", |a| {
+        counts(a, keys, 0, 0) && a.flattens.is_empty()
+    })
 }
 
 #[test]
@@ -302,7 +316,7 @@ fn live_demo_orders_bulk_and_auto_flatten() {
 
 #[test]
 #[ignore = "sends orders to live MetaQuotes demo accounts and toggles Algo Trading"]
-fn live_demo_flatten_retry_after_algo_off() {
+fn live_demo_flatten_alert_when_algo_is_off() {
     run(algo_off_scenario);
 }
 
@@ -375,13 +389,15 @@ fn run(scenario: fn(&mut FleetApp, &[AccountKey]) -> Res) {
                     + s.orders.iter().filter(|o| o.magic == MAGIC).count()
             })
             .sum();
-        // A failed op is not sent again here either, only refusals by the terminal itself.
-        let clean = app.flatten_retried.is_empty()
+        // Only opening orders happened so far? Then closing them here is a first attempt.
+        // Otherwise an earlier close may still execute, so a human has to look.
+        let clean = !CLOSING.get()
+            && app.cfg.risk.is_empty()
             && app
                 .state
                 .results
                 .iter()
-                .all(|r| matches!(&r.result, Ok(t) if t.is_success() || t.retcode == 10027));
+                .all(|r| matches!(&r.result, Ok(t) if t.is_success()));
         if ours > 0 && !clean {
             println!("{ours} test position(s)/order(s) left open: close them in MT5");
         } else if ours > 0 {

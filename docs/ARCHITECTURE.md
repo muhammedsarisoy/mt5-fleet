@@ -34,13 +34,11 @@
   (`fleet_core::plan`, `fleet_core::fleet::bulk_plan`). The user sees it in a dialog, and only the confirmed
   ops are sent. Risk blocks show up as skip reasons in the plan.
 * **Safety invariants**
-  1. No automatic retry of trade ops, with two exceptions: filling-mode fallback on retcode 10030 (see PROTOCOL), and
-     auto-flatten ops refused with 10027 (Algo Trading off, so the terminal never sent them). The app sends those once
-     more when Algo Trading is back, if the same account is still in breach (`flatten_watch.rs`).
+  1. No automatic retry of trade ops, except filling-mode fallback on retcode 10030 (see PROTOCOL).
   2. Ops that are in flight when a worker dies are reported as failed with "state unknown, check terminal".
      They are never re-sent.
   3. Lot sizes round down, never up.
-  4. `FlattenAndBlock` is opt-in per account and fires at most once per breach, apart from that retry.
+  4. `FlattenAndBlock` is opt-in per account and fires at most once per breach.
   5. No credentials are ever stored or sent; the user logs the terminals in.
 
 ## Data on disk

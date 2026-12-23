@@ -22,7 +22,7 @@ AccountInfo = namedtuple(
     "AccountInfo",
     "login server name currency leverage balance equity profit margin margin_free margin_level trade_allowed",
 )
-TerminalInfo = namedtuple("TerminalInfo", "connected trade_allowed tradeapi_disabled path")
+TerminalInfo = namedtuple("TerminalInfo", "connected trade_allowed path")
 TradePosition = namedtuple(
     "TradePosition",
     "ticket symbol type volume price_open price_current sl tp profit swap magic comment time",
@@ -45,7 +45,6 @@ class _State:
         self.init_kwargs: dict[str, Any] = {}
         self.connected = True
         self.algo = True
-        self.api_disabled = False
         self.account = AccountInfo(5000001, "Demo-Server", "Test", "USD", 100, 100000.0, 100050.0, 50.0, 0.0, 100050.0, 0.0, True)
         self.positions = [
             TradePosition(11, "EURUSD", POSITION_TYPE_BUY, 1.0, 1.1, 1.1005, 0.0, 1.12, 50.0, 0.0, 7, "a", 1700000000),
@@ -97,7 +96,7 @@ def last_error() -> tuple[int, str]:
 
 
 def terminal_info() -> TerminalInfo:
-    return TerminalInfo(STATE.connected, STATE.algo, STATE.api_disabled, r"C:\MT5\Demo1")
+    return TerminalInfo(STATE.connected, STATE.algo, r"C:\MT5\Demo1")
 
 
 def account_info() -> AccountInfo:

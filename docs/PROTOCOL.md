@@ -72,8 +72,7 @@ Every message has `"type"`.
 ## Field mapping (MT5 -> protocol)
 
 * `AccountInfo`: `login, server, name, currency, leverage, balance, equity, profit, margin, margin_free, margin_level`;
-  `trade_allowed` = `account_info().trade_allowed`; `trade_expert` = `terminal_info().trade_allowed` (the Algo Trading button) and not `tradeapi_disabled`
-  (trading through the Python API switched off in the options). Either one makes `order_send` return 10027.
+  `trade_allowed` = `account_info().trade_allowed`; `trade_expert` = `terminal_info().trade_allowed` (the Algo Trading button).
 * `Position`: `type` 0 maps to `"buy"`, 1 maps to `"sell"`; `sl`/`tp` of `0.0` map to `null`; `time` = `position.time`.
 * `PendingOrder`: from `orders_get()`. `type` 2/3/4/5 map to `buy_limit/sell_limit/buy_stop/sell_stop`.
   Skip other types (stop-limit) and send one `log` warning per ticket.

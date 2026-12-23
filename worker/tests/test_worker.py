@@ -98,11 +98,6 @@ class ReadOpsTests(WorkerTestCase):
         self.assertEqual(r["account"]["login"], 5000001)
         self.assertTrue(r["account"]["trade_expert"])
 
-    def test_trade_expert_needs_both_switches(self) -> None:
-        for algo, api_disabled, want in [(True, False, True), (False, False, False), (True, True, False)]:
-            fake.STATE.algo, fake.STATE.api_disabled = algo, api_disabled
-            self.assertIs(self.ok("snapshot")["account"]["trade_expert"], want)
-
     def test_snapshot_mapping(self) -> None:
         s = self.ok("snapshot")
         p1, p2 = s["positions"]
